@@ -9,8 +9,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 ///
 /// Behavioral contract diffing for closed-source binaries: inspect a
 /// binary's exported symbols, extract a YAML behavioral contract, and
-/// verify a newer binary against that contract. Initial MVP, not the
-/// final product (see README.md).
+/// verify a newer binary against that contract. When DWARF debug
+/// info is present, function signatures are extracted and diffed.
+/// Not the final product (see README.md).
 #[derive(Parser)]
 #[command(name = "kawim", version, about, long_about = None)]
 struct Cli {
@@ -30,12 +31,25 @@ enum Command {
         /// Emit machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
+        /// Also extract function signatures from DWARF debug info.
+        #[arg(long)]
+        signatures: bool,
+        /// DWARF source: a .dSYM bundle or a separate ELF/Mach-O
+        /// file carrying DWARF. Default: embedded DWARF or a
+        /// sibling <file>.dSYM.
+        #[arg(long, value_name = "PATH")]
+        debug_info: Option<PathBuf>,
+        /// PDB file for PE binaries (planned for v0.4; currently a
+        /// clean error).
+        #[arg(long, value_name = "FILE")]
+        pdb: Option<PathBuf>,
     },
     /// Extract a YAML behavioral contract from a binary.
     ///
     /// The contract is a deterministic snapshot (no timestamps, no
-    /// absolute paths) of exported symbols, GNU versions, sizes, and
-    /// immediate constants from x86/x86-64 disassembly.
+    /// absolute paths) of exported symbols, GNU versions, sizes,
+    /// immediate constants from x86/x86-64 disassembly, and DWARF
+    /// function signatures when debug info is present.
     Extract {
         /// Path to the binary (.so, .dll, .dylib, executable, ...).
         path: PathBuf,
@@ -46,6 +60,15 @@ enum Command {
         /// Extract the full contract for `verify`.
         #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
+        /// DWARF source: a .dSYM bundle or a separate ELF/Mach-O
+        /// file carrying DWARF. Default: embedded DWARF or a
+        /// sibling <file>.dSYM.
+        #[arg(long, value_name = "PATH")]
+        debug_info: Option<PathBuf>,
+        /// PDB file for PE binaries (planned for v0.4; currently a
+        /// clean error).
+        #[arg(long, value_name = "FILE")]
+        pdb: Option<PathBuf>,
     },
     /// Verify a binary against a previously extracted contract.
     ///
@@ -60,6 +83,14 @@ enum Command {
         /// Report format.
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// DWARF source for the newer binary: a .dSYM bundle or a
+        /// separate ELF/Mach-O file carrying DWARF.
+        #[arg(long, value_name = "PATH")]
+        debug_info: Option<PathBuf>,
+        /// PDB file for PE binaries (planned for v0.4; currently a
+        /// clean error).
+        #[arg(long, value_name = "FILE")]
+        pdb: Option<PathBuf>,
     },
 }
 
@@ -87,13 +118,31 @@ fn write_stdout(text: &str) -> Result<()> {
 fn run() -> Result<u8> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Inspect { path, filter, json } => {
-            let report = kawim::inspect(&path, filter.as_deref())?;
+        Command::Inspect {
+            path,
+            filter,
+            json,
+            signatures,
+            debug_info,
+            pdb,
+        } => {
+            let options = kawim::ExtractOptions { debug_info, pdb };
+            let report =
+                kawim::inspect_with_options(&path, filter.as_deref(), signatures, &options)?;
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
                 let mut text = format!("{} ({})\n", report.file, report.format);
                 text.push_str(&format!("{} exported symbol(s)\n", report.count));
+                if let Some(debug_info) = &report.debug_info {
+                    text.push_str(&format!(
+                        "Signatures: {}/{} exported functions (debug info: {}, {})\n",
+                        debug_info.signatures,
+                        debug_info.functions,
+                        debug_info.kind,
+                        debug_info.origin
+                    ));
+                }
                 for s in &report.symbols {
                     let version = match &s.version {
                         // @@ = default version, @ = compatibility version.
@@ -109,6 +158,14 @@ fn run() -> Result<u8> {
                         "  {:#018x}  {:>8}  {:<8} {:<6} {}{}{}\n",
                         s.address, s.size, s.kind, s.binding, s.name, version, arch
                     ));
+                    if let Some(sig) = &s.signature {
+                        text.push_str(&format!(
+                            "      {} [{} via {}]\n",
+                            sig.display(),
+                            sig.source,
+                            sig.matched_by
+                        ));
+                    }
                 }
                 text
             };
@@ -119,17 +176,29 @@ fn run() -> Result<u8> {
             path,
             output,
             filter,
+            debug_info,
+            pdb,
         } => {
-            let contract = kawim::extract(&path, filter.as_deref())?;
+            let options = kawim::ExtractOptions { debug_info, pdb };
+            let contract = kawim::extract_with_options(&path, filter.as_deref(), &options)?;
             let yaml = contract.to_yaml()?;
             match output {
                 Some(output) => {
-                    std::fs::write(&output, yaml)
-                        .with_context(|| format!("cannot write '{}'", output.display()))?;
+                    kawim::write_contract_atomic(&output, &yaml)?;
+                    let coverage = kawim::contract_coverage(&contract);
+                    let debug_note = match &contract.source.debug_info {
+                        Some(info) if info.kind != "none" => {
+                            format!(" (debug info: {}, {})", info.kind, info.origin)
+                        }
+                        _ => " (no debug info)".to_string(),
+                    };
                     eprintln!(
-                        "wrote contract for {} symbol(s) to {}",
+                        "wrote contract for {} symbol(s) to {}; signatures for {}/{} exported functions{}",
                         contract.symbols.len(),
-                        output.display()
+                        output.display(),
+                        coverage.signatures,
+                        coverage.functions,
+                        debug_note
                     );
                 }
                 None => write_stdout(&yaml)?,
@@ -140,12 +209,15 @@ fn run() -> Result<u8> {
             path,
             against,
             format,
+            debug_info,
+            pdb,
         } => {
+            let options = kawim::ExtractOptions { debug_info, pdb };
             let yaml = std::fs::read_to_string(&against)
                 .with_context(|| format!("cannot read contract '{}'", against.display()))?;
             let contract = kawim::parse_contract(&yaml)
                 .with_context(|| format!("invalid contract '{}'", against.display()))?;
-            let report = kawim::verify(&path, &contract)?;
+            let report = kawim::verify_with_options(&path, &contract, &options)?;
             let text = match format {
                 ReportFormat::Text => kawim::render_verify_text(&report),
                 ReportFormat::Markdown => kawim::render_verify_markdown(&report),

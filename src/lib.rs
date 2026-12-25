@@ -2,18 +2,24 @@
 //!
 //! Operations: inspecting the exported symbols of a binary (ELF, PE, or
 //! Mach-O), extracting a YAML behavioral contract from it, and verifying
-//! a newer binary against a contract. This is an initial MVP, not the
-//! final product: comparison covers exported symbols, GNU versions,
-//! sizes, and immediate constants from x86 disassembly — not parameter
-//! types, struct layouts, or preconditions. See `PLAN.md`.
+//! a newer binary against a contract. Comparison covers exported
+//! symbols, GNU versions, sizes, immediate constants from x86
+//! disassembly, and — when DWARF debug info is present — function
+//! signatures. Struct layouts and preconditions are not covered yet.
+//! See `PLAN.md`.
 
 mod contract;
+mod dwarf;
+mod signature;
 
 pub use contract::{
-    compare_contracts, extract, extract_bytes, parse_contract, render_verify_markdown,
-    render_verify_text, verify, Change, Constant, Contract, ContractSource, ContractSymbol,
-    Summary, VerifyReport, CONTRACT_SCHEMA_VERSION,
+    compare_contracts, contract_coverage, extract, extract_bytes, extract_with_options,
+    parse_contract, render_verify_markdown, render_verify_text, verify, verify_with_options,
+    write_contract_atomic, Change, Constant, Contract, ContractSource, ContractSymbol,
+    ExtractOptions, SignatureCoverage, Summary, VerifyReport, CONTRACT_SCHEMA_VERSION,
+    MIN_CONTRACT_SCHEMA_VERSION,
 };
+pub use signature::{Coverage, DebugInfoSummary, Parameter, Signature};
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -49,6 +55,11 @@ pub struct Symbol {
     /// Architecture slice for fat Mach-O binaries (e.g. "arm64",
     /// "x86_64"), else null.
     pub arch: Option<String>,
+    /// Function signature from DWARF debug info. Only present when
+    /// requested via `inspect --signatures`; omitted otherwise so
+    /// the default JSON schema is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Signature>,
 }
 
 /// Result of inspecting one file. This is the `--json` output schema.
@@ -58,6 +69,10 @@ pub struct Report {
     /// "ELF", "PE", "Mach-O", or "Mach-O (fat)".
     pub format: String,
     pub count: usize,
+    /// Debug-info provenance and signature coverage. Only present
+    /// when signatures were requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_info: Option<DebugInfoSummary>,
     pub symbols: Vec<Symbol>,
 }
 
@@ -66,13 +81,70 @@ pub struct Report {
 /// `filter`, when given, keeps only symbols whose name contains it
 /// (case-sensitive substring match).
 pub fn inspect(path: &Path, filter: Option<&str>) -> Result<Report> {
+    inspect_with_options(path, filter, false, &ExtractOptions::default())
+}
+
+/// Inspect with optional DWARF signature extraction.
+///
+/// When `signatures` is true, each exported function with usable
+/// DWARF debug info carries its signature, and the report includes
+/// debug-info provenance and coverage counts for the shown symbols.
+pub fn inspect_with_options(
+    path: &Path,
+    filter: Option<&str>,
+    signatures: bool,
+    options: &ExtractOptions,
+) -> Result<Report> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))?;
     let mut report =
         inspect_bytes(&bytes).with_context(|| format!("cannot parse '{}'", path.display()))?;
     report.file = path.display().to_string();
+    if signatures || options.debug_info.is_some() || options.pdb.is_some() {
+        // Reuse contract extraction for signature matching so inspect
+        // and extract can never disagree.
+        let contract = extract_with_options(path, None, options)?;
+        let mut by_group: std::collections::BTreeMap<(String, Option<String>), Signature> =
+            std::collections::BTreeMap::new();
+        for symbol in &contract.symbols {
+            if let Some(sig) = &symbol.signature {
+                by_group
+                    .entry((symbol.name.clone(), symbol.arch.clone()))
+                    .or_insert_with(|| sig.clone());
+            }
+        }
+        // Contract arch is the detected arch; inspect arch is only
+        // set for fat Mach-O. Match on name first, then arch when
+        // the report carries one.
+        for symbol in &mut report.symbols {
+            let found = by_group
+                .iter()
+                .find(|((name, arch), _)| {
+                    name == &symbol.name && (symbol.arch.is_none() || arch == &symbol.arch)
+                })
+                .map(|(_, sig)| sig.clone());
+            symbol.signature = found;
+        }
+        report.debug_info = contract.source.debug_info.clone();
+    }
     if let Some(filter) = filter {
         report.symbols.retain(|s| s.name.contains(filter));
         report.count = report.symbols.len();
+    }
+    if let Some(debug_info) = &mut report.debug_info {
+        // Coverage reflects the shown symbols after filtering.
+        let mut functions = std::collections::BTreeSet::new();
+        let mut with_sig = std::collections::BTreeSet::new();
+        for symbol in &report.symbols {
+            if matches!(symbol.kind.as_str(), "function" | "ifunc" | "export") {
+                let key = (symbol.name.clone(), symbol.arch.clone());
+                functions.insert(key.clone());
+                if symbol.signature.is_some() {
+                    with_sig.insert(key);
+                }
+            }
+        }
+        debug_info.functions = functions.len();
+        debug_info.signatures = with_sig.len();
     }
     Ok(report)
 }
@@ -86,6 +158,7 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<Report> {
         file: String::new(),
         format,
         count: symbols.len(),
+        debug_info: None,
         symbols,
     })
 }
@@ -101,6 +174,8 @@ pub(crate) struct Entry {
     /// Immediate constants from x86/x86-64 disassembly of the function
     /// body; empty for non-x86, non-function, or unmappable symbols.
     pub constants: Vec<u64>,
+    /// Candidate addresses for DWARF low_pc matching.
+    pub match_addresses: Vec<u64>,
 }
 
 /// Parse a binary and return its format and exported-symbol entries,
@@ -342,9 +417,11 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
                 version,
                 default_version,
                 arch: None,
+                signature: None,
             },
             detected_arch: detected_arch.clone(),
             constants,
+            match_addresses: vec![sym.st_value],
         });
     }
     out
@@ -444,9 +521,11 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                     version: None,
                     default_version: true,
                     arch: None,
+                    signature: None,
                 },
                 detected_arch: detected_arch.clone(),
                 constants,
+                match_addresses: vec![rva],
             })
         })
         .collect()
@@ -538,9 +617,19 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
                         version: None,
                         default_version: true,
                         arch: arch.clone(),
+                        signature: None,
                     },
                     detected_arch: detected_arch.clone(),
                     constants,
+                    match_addresses: {
+                        let mut addrs = vec![e.offset];
+                        if let Some(abs) = base.checked_add(e.offset) {
+                            if abs != e.offset {
+                                addrs.push(abs);
+                            }
+                        }
+                        addrs
+                    },
                 }
             })
             .collect())
@@ -594,6 +683,7 @@ mod tests {
             version: None,
             default_version: true,
             arch: None,
+            signature: None,
         }
     }
 
@@ -646,6 +736,7 @@ mod tests {
             file: "libfoo.so".to_string(),
             format: "ELF".to_string(),
             count: 1,
+            debug_info: None,
             symbols: vec![Symbol {
                 name: "InitDevice".to_string(),
                 address: 0x1234,
@@ -655,6 +746,7 @@ mod tests {
                 version: Some("FOO_1.0".to_string()),
                 default_version: true,
                 arch: None,
+                signature: None,
             }],
         };
         let value: serde_json::Value =

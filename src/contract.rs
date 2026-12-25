@@ -2,22 +2,40 @@
 //!
 //! A contract is a deterministic, diffable snapshot of a binary's
 //! exported interface: symbol names, kinds, bindings, GNU versions,
-//! sizes, and immediate constants found by x86/x86-64 disassembly.
-//! It deliberately does *not* contain parameter types, struct layouts,
-//! or preconditions — those are not in the export table and need debug
-//! info (DWARF/PDB) or deeper analysis (see PLAN.md).
+//! sizes, immediate constants found by x86/x86-64 disassembly, and —
+//! when DWARF debug info is present (schema v2) — function
+//! signatures. It does *not* contain struct layouts or
+//! preconditions; those need deeper analysis (see PLAN.md).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::analyze_bytes;
+use crate::dwarf::{collect_signatures, ExportRef};
+use crate::signature::{strip_restrict, Coverage, DebugInfoSummary, Signature};
 
-/// Current contract schema version. `verify` rejects other versions
-/// with a clear error instead of guessing.
-pub const CONTRACT_SCHEMA_VERSION: u32 = 1;
+/// Current contract schema version written by `extract`.
+pub const CONTRACT_SCHEMA_VERSION: u32 = 2;
+/// Oldest contract schema version `verify` still understands.
+/// Schema v1 contracts have no signatures; signature diffing is
+/// skipped for them.
+pub const MIN_CONTRACT_SCHEMA_VERSION: u32 = 1;
+
+/// Options controlling debug-info signature extraction.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractOptions {
+    /// Explicit DWARF source: a `.dSYM` bundle or a separate
+    /// ELF/Mach-O file carrying DWARF. Without it, embedded DWARF
+    /// and a sibling `<file>.dSYM` are used when present.
+    pub debug_info: Option<PathBuf>,
+    /// PDB file for PE binaries. PDB extraction is planned for
+    /// v0.4; passing this in v0.3 is a clean, explicit error.
+    pub pdb: Option<PathBuf>,
+}
 
 /// An immediate constant, serialized in YAML/JSON as a hex string
 /// (`"0xdeadbeef"`) for readability. Deserialization also accepts a
@@ -80,6 +98,10 @@ pub struct ContractSource {
     pub file: String,
     /// "ELF", "PE", "Mach-O", or "Mach-O (fat)".
     pub format: String,
+    /// Debug-info provenance and signature coverage (schema v2).
+    /// Absent in schema v1 contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_info: Option<DebugInfoSummary>,
 }
 
 /// One symbol in a contract. Identity for diffing is `(name, arch)`;
@@ -108,13 +130,18 @@ pub struct ContractSymbol {
     /// Empty for non-x86, non-function, or unmappable symbols.
     #[serde(default)]
     pub constants: Vec<Constant>,
+    /// Function signature from DWARF debug info (schema v2), when
+    /// available. Stored identically on every GNU-version entry of
+    /// a `(name, arch)` group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Signature>,
 }
 
 fn default_true() -> bool {
     true
 }
 
-/// A behavioral contract (schema v1), as written by `kawim extract`.
+/// A behavioral contract (schema v2), as written by `kawim extract`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contract {
     pub schema_version: u32,
@@ -137,52 +164,175 @@ impl Contract {
     }
 }
 
-/// Extract a contract from the binary at `path`.
+/// Extract a contract from the binary at `path`, using embedded
+/// DWARF or a sibling `.dSYM` for signatures when present.
 ///
 /// `filter`, when given, keeps only symbols whose name contains it —
 /// useful for inspecting a subset, but extract the full contract for
 /// `verify`, or every unfiltered symbol will report as "added".
 pub fn extract(path: &Path, filter: Option<&str>) -> Result<Contract> {
+    extract_with_options(path, filter, &ExtractOptions::default())
+}
+
+/// Extract a contract with explicit debug-info options.
+pub fn extract_with_options(
+    path: &Path,
+    filter: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<Contract> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))?;
     let basename = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let mut contract = extract_bytes(&bytes, &basename)
+    let mut contract = build_contract(&bytes, &basename, Some(path), options)
         .with_context(|| format!("cannot parse '{}'", path.display()))?;
     if let Some(filter) = filter {
         contract.symbols.retain(|s| s.name.contains(filter));
+        refresh_coverage(&mut contract);
     }
     Ok(contract)
 }
 
-/// Extract a contract from raw bytes. `source_file` should be a
-/// basename; it is recorded verbatim in the contract.
+/// Extract a contract from raw bytes, using embedded DWARF only.
+/// `source_file` should be a basename; it is recorded verbatim.
 pub fn extract_bytes(bytes: &[u8], source_file: &str) -> Result<Contract> {
+    build_contract(bytes, source_file, None, &ExtractOptions::default())
+}
+
+fn build_contract(
+    bytes: &[u8],
+    source_file: &str,
+    binary_path: Option<&Path>,
+    options: &ExtractOptions,
+) -> Result<Contract> {
+    if options.pdb.is_some() {
+        return Err(anyhow!(
+            "PDB signature extraction is not implemented yet (planned for v0.4); --pdb cannot be used in v0.3"
+        ));
+    }
     let (format, entries) = analyze_bytes(bytes)?;
-    let symbols = entries
-        .into_iter()
-        .map(|entry| ContractSymbol {
-            name: entry.symbol.name,
-            kind: entry.symbol.kind,
-            binding: entry.symbol.binding,
-            version: entry.symbol.version,
-            default_version: entry.symbol.default_version,
-            arch: entry.symbol.arch.or(entry.detected_arch),
-            size: entry.symbol.size,
-            constants: entry.constants.into_iter().map(Constant).collect(),
+    let exports: Vec<ExportRef> = entries
+        .iter()
+        .map(|entry| ExportRef {
+            name: entry.symbol.name.clone(),
+            addresses: entry.match_addresses.clone(),
+            arch: entry
+                .symbol
+                .arch
+                .clone()
+                .or_else(|| entry.detected_arch.clone()),
+            kind: entry.symbol.kind.clone(),
         })
         .collect();
-    Ok(Contract {
+    let dwarf = collect_signatures(
+        bytes,
+        &format,
+        &exports,
+        binary_path,
+        options.debug_info.as_deref(),
+    )?;
+    let (signatures, debug_kind, debug_origin) = match dwarf {
+        Some(outcome) => (outcome.signatures, "dwarf", outcome.origin),
+        None => (BTreeMap::new(), "none", "none".to_string()),
+    };
+    let symbols = entries
+        .into_iter()
+        .map(|entry| {
+            let arch = entry.symbol.arch.or(entry.detected_arch);
+            let signature = signatures
+                .get(&(entry.symbol.name.clone(), arch.clone()))
+                .cloned();
+            ContractSymbol {
+                name: entry.symbol.name,
+                kind: entry.symbol.kind,
+                binding: entry.symbol.binding,
+                version: entry.symbol.version,
+                default_version: entry.symbol.default_version,
+                arch,
+                size: entry.symbol.size,
+                constants: entry.constants.into_iter().map(Constant).collect(),
+                signature,
+            }
+        })
+        .collect();
+    let mut contract = Contract {
         schema_version: CONTRACT_SCHEMA_VERSION,
         tool: "kawim".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         source: ContractSource {
             file: source_file.to_string(),
             format,
+            debug_info: Some(DebugInfoSummary {
+                kind: debug_kind.to_string(),
+                origin: debug_origin,
+                signatures: 0,
+                functions: 0,
+            }),
         },
         symbols,
-    })
+    };
+    refresh_coverage(&mut contract);
+    Ok(contract)
+}
+
+/// Signature coverage of a contract: exported function groups with a
+/// usable signature, out of exported function groups total.
+pub fn contract_coverage(contract: &Contract) -> Coverage {
+    let mut functions: BTreeSet<Identity> = BTreeSet::new();
+    let mut signatures: BTreeSet<Identity> = BTreeSet::new();
+    for symbol in &contract.symbols {
+        if matches!(symbol.kind.as_str(), "function" | "ifunc" | "export") {
+            let identity = (symbol.name.clone(), symbol.arch.clone());
+            functions.insert(identity.clone());
+            if symbol.signature.is_some() {
+                signatures.insert(identity);
+            }
+        }
+    }
+    Coverage {
+        signatures: signatures.len(),
+        functions: functions.len(),
+    }
+}
+
+fn refresh_coverage(contract: &mut Contract) {
+    let coverage = contract_coverage(contract);
+    if let Some(debug_info) = &mut contract.source.debug_info {
+        debug_info.signatures = coverage.signatures;
+        debug_info.functions = coverage.functions;
+    }
+}
+
+/// Write a contract file atomically: write to a temporary file in
+/// the target directory, then rename. A failed write leaves no
+/// partial or truncated contract behind.
+pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "contract.yaml".to_string());
+    let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("cannot write '{}'", path.display()))?;
+        file.write_all(yaml.as_bytes())
+            .with_context(|| format!("cannot write '{}'", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("cannot write '{}'", path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("cannot write '{}'", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
 }
 
 /// Parse and validate a contract from YAML text.
@@ -192,10 +342,11 @@ pub fn extract_bytes(bytes: &[u8], source_file: &str) -> Result<Contract> {
 pub fn parse_contract(yaml: &str) -> Result<Contract> {
     let mut contract: Contract =
         serde_yaml::from_str(yaml).map_err(|e| anyhow!("malformed contract: {e}"))?;
-    if contract.schema_version != CONTRACT_SCHEMA_VERSION {
+    if !(MIN_CONTRACT_SCHEMA_VERSION..=CONTRACT_SCHEMA_VERSION).contains(&contract.schema_version) {
         return Err(anyhow!(
-            "unsupported contract schema_version {} (this kawim understands version {})",
+            "unsupported contract schema_version {} (this kawim understands versions {} and {})",
             contract.schema_version,
+            MIN_CONTRACT_SCHEMA_VERSION,
             CONTRACT_SCHEMA_VERSION
         ));
     }
@@ -211,6 +362,71 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
         }
         symbol.constants.sort();
         symbol.constants.dedup();
+        if let Some(sig) = &symbol.signature {
+            if !matches!(sig.source.as_str(), "dwarf" | "pdb")
+                || !matches!(sig.matched_by.as_str(), "linkage_name" | "address" | "name")
+            {
+                return Err(anyhow!(
+                    "malformed contract: signature for '{}' has unknown source/matched_by",
+                    symbol.name
+                ));
+            }
+            if sig.parameters.len() > 1024 {
+                return Err(anyhow!(
+                    "malformed contract: signature for '{}' has implausibly many parameters",
+                    symbol.name
+                ));
+            }
+            if sig.return_type.is_empty() || sig.return_declared_type.is_empty() {
+                return Err(anyhow!(
+                    "malformed contract: signature for '{}' has an empty return type",
+                    symbol.name
+                ));
+            }
+            for param in &sig.parameters {
+                if param.ty.is_empty() || param.declared_type.is_empty() {
+                    return Err(anyhow!(
+                        "malformed contract: signature for '{}' has an empty parameter type",
+                        symbol.name
+                    ));
+                }
+            }
+        }
+    }
+    // A signature is a property of the (name, arch) group: entries
+    // of one group must not disagree about it.
+    {
+        let mut group_sigs: BTreeMap<Identity, Option<&Signature>> = BTreeMap::new();
+        for symbol in &contract.symbols {
+            let identity = (symbol.name.clone(), symbol.arch.clone());
+            match group_sigs.get(&identity) {
+                Some(existing) => {
+                    if *existing != symbol.signature.as_ref() {
+                        return Err(anyhow!(
+                            "malformed contract: conflicting signatures for symbol '{}'",
+                            symbol.name
+                        ));
+                    }
+                }
+                None => {
+                    group_sigs.insert(identity, symbol.signature.as_ref());
+                }
+            }
+        }
+    }
+    if let Some(debug_info) = &contract.source.debug_info {
+        let coverage = contract_coverage(&contract);
+        if debug_info.signatures != coverage.signatures
+            || debug_info.functions != coverage.functions
+        {
+            return Err(anyhow!(
+                "malformed contract: debug_info coverage {}/{} does not match symbols {}/{}",
+                debug_info.signatures,
+                debug_info.functions,
+                coverage.signatures,
+                coverage.functions
+            ));
+        }
     }
     contract.symbols.sort_by(|a, b| {
         a.name
@@ -247,6 +463,13 @@ pub struct Summary {
     pub unchanged: usize,
 }
 
+/// Signature coverage on both sides of a verify run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SignatureCoverage {
+    pub contract: Coverage,
+    pub current: Coverage,
+}
+
 /// Result of verifying a binary against a contract. This is also the
 /// `--format json` schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -257,6 +480,7 @@ pub struct VerifyReport {
     /// Basename recorded in the contract.
     pub contract_file: String,
     pub contract_format: String,
+    pub signature_coverage: SignatureCoverage,
     pub summary: Summary,
     pub changes: Vec<Change>,
 }
@@ -269,7 +493,16 @@ impl VerifyReport {
 
 /// Verify the binary at `path` against a previously extracted contract.
 pub fn verify(path: &Path, contract: &Contract) -> Result<VerifyReport> {
-    let current = extract(path, None)?;
+    verify_with_options(path, contract, &ExtractOptions::default())
+}
+
+/// Verify with explicit debug-info options for the newer binary.
+pub fn verify_with_options(
+    path: &Path,
+    contract: &Contract,
+    options: &ExtractOptions,
+) -> Result<VerifyReport> {
+    let current = extract_with_options(path, None, options)?;
     Ok(compare_contracts(contract, &current))
 }
 
@@ -302,15 +535,208 @@ fn format_constants(constants: &BTreeSet<Constant>) -> String {
     format!("[{}]", labels.join(", "))
 }
 
+/// Verdict for one compared type (return or parameter).
+enum TypeVerdict {
+    Same,
+    Compatible(String),
+    Suspicious(String),
+    Breaking(String),
+}
+
+fn type_is_unknown(ty: &str) -> bool {
+    ty == "unknown"
+        || ty.starts_with("unknown ")
+        || ty.starts_with("unknown*")
+        || ty.starts_with("unknown&")
+        || ty.contains("(unknown")
+        || ty.contains(", unknown")
+}
+
+/// Compare one type pair under the both-differ rule: breaking only
+/// when both the declared and canonical types differ and both sides
+/// are resolved. Identical text is no change even when unresolved
+/// (deliberate trade-off, see design doc); any other difference with
+/// an unresolved side is suspicious, never breaking.
+fn compare_type(
+    label: &str,
+    old_ty: &str,
+    old_declared: &str,
+    old_resolved: bool,
+    new_ty: &str,
+    new_declared: &str,
+    new_resolved: bool,
+) -> TypeVerdict {
+    if old_ty == new_ty && old_declared == new_declared {
+        return TypeVerdict::Same;
+    }
+    if !old_resolved || !new_resolved || type_is_unknown(old_ty) || type_is_unknown(new_ty) {
+        return TypeVerdict::Suspicious(format!(
+            "{label} type unverifiable: {old_declared} -> {new_declared}"
+        ));
+    }
+    if old_ty != new_ty && old_declared != new_declared {
+        return TypeVerdict::Breaking(format!(
+            "{label} type changed: {old_declared} -> {new_declared}"
+        ));
+    }
+    if old_ty != new_ty {
+        // Declared name unchanged, canonical target renamed
+        // internally (e.g. struct tag rename behind a typedef).
+        return TypeVerdict::Compatible(format!(
+            "{label} internal type name changed: {old_ty} -> {new_ty} (declared {old_declared} unchanged)"
+        ));
+    }
+    // Canonical identical, declared differs: typedef rename or
+    // restrict-only difference. Both are compatible.
+    if strip_restrict(old_declared) == strip_restrict(new_declared) {
+        TypeVerdict::Compatible(format!(
+            "{label} restrict qualifier changed: {old_declared} -> {new_declared}"
+        ))
+    } else {
+        TypeVerdict::Compatible(format!(
+            "{label} declared type renamed: {old_declared} -> {new_declared} (same underlying type)"
+        ))
+    }
+}
+
+/// Compare two signatures of one symbol group. Returns
+/// (severity, change, detail) entries.
+fn compare_signatures(
+    old: &Signature,
+    new: &Signature,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut breaking: Vec<String> = Vec::new();
+    let mut suspicious: Vec<String> = Vec::new();
+    let mut compatible: Vec<String> = Vec::new();
+
+    match (&old.class, &new.class) {
+        (Some(a), Some(b)) if a != b => {
+            breaking.push(format!("containing class changed: {a} -> {b}"));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            suspicious.push("containing class unverifiable".to_string());
+        }
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (&old.calling_convention, &new.calling_convention) {
+        if a != b {
+            breaking.push(format!("calling convention changed: {a} -> {b}"));
+        }
+    }
+    if old.variadic != new.variadic {
+        breaking.push(format!(
+            "variadic changed: {} -> {}",
+            old.variadic, new.variadic
+        ));
+    }
+    if old.parameters.len() != new.parameters.len() {
+        breaking.push(format!(
+            "parameter count changed: {} -> {}",
+            old.parameters.len(),
+            new.parameters.len()
+        ));
+    }
+
+    fn verdict(
+        v: TypeVerdict,
+        breaking: &mut Vec<String>,
+        suspicious: &mut Vec<String>,
+        compatible: &mut Vec<String>,
+    ) {
+        match v {
+            TypeVerdict::Same => {}
+            TypeVerdict::Compatible(m) => compatible.push(m),
+            TypeVerdict::Suspicious(m) => suspicious.push(m),
+            TypeVerdict::Breaking(m) => breaking.push(m),
+        }
+    }
+    verdict(
+        compare_type(
+            "return",
+            &old.return_type,
+            &old.return_declared_type,
+            old.return_type_resolved,
+            &new.return_type,
+            &new.return_declared_type,
+            new.return_type_resolved,
+        ),
+        &mut breaking,
+        &mut suspicious,
+        &mut compatible,
+    );
+    for (i, (old_p, new_p)) in old.parameters.iter().zip(new.parameters.iter()).enumerate() {
+        let label = format!("parameter {}", i + 1);
+        let before_breaking = breaking.len();
+        verdict(
+            compare_type(
+                &label,
+                &old_p.ty,
+                &old_p.declared_type,
+                old_p.resolved,
+                &new_p.ty,
+                &new_p.declared_type,
+                new_p.resolved,
+            ),
+            &mut breaking,
+            &mut suspicious,
+            &mut compatible,
+        );
+        if breaking.len() == before_breaking
+            && !old_p.name.is_empty()
+            && !new_p.name.is_empty()
+            && old_p.name != new_p.name
+        {
+            compatible.push(format!("{label} renamed: {} -> {}", old_p.name, new_p.name));
+        }
+    }
+
+    let display = format!("{} -> {}", old.display(), new.display());
+    let mut out = Vec::new();
+    if !breaking.is_empty() {
+        out.push((
+            "breaking",
+            "signature_changed",
+            format!("signature changed: {display} ({})", breaking.join("; ")),
+        ));
+    }
+    if !suspicious.is_empty() {
+        out.push((
+            "suspicious",
+            "signature_unverifiable",
+            format!(
+                "signature unverifiable: {display} ({})",
+                suspicious.join("; ")
+            ),
+        ));
+    }
+    if breaking.is_empty() && suspicious.is_empty() && !compatible.is_empty() {
+        out.push((
+            "compatible",
+            "signature_note",
+            format!("signature note: {display} ({})", compatible.join("; ")),
+        ));
+    }
+    out
+}
+
+fn group_signature<'a>(syms: &[&'a ContractSymbol]) -> Option<&'a Signature> {
+    syms.iter().find_map(|s| s.signature.as_ref())
+}
+
 /// Compare an old contract against a freshly extracted one.
 ///
 /// Classification:
 /// - **breaking**: symbol removed, kind changed, default GNU version
-///   removed/changed (including versioned → unversioned).
+///   removed/changed (including versioned → unversioned), signature
+///   changed (return/parameter type under the both-differ rule,
+///   parameter count, variadic, calling convention, class).
 /// - **suspicious**: size changed (both known), constants removed,
 ///   binding changed, version set changed without losing the default,
-///   versioning introduced where there was none.
-/// - **compatible**: symbol added, constants only added.
+///   versioning introduced where there was none, signature present
+///   in the contract but unverifiable in the new binary.
+/// - **compatible**: symbol added, constants only added, signature
+///   newly available, parameter/typedef renames, restrict-only and
+///   internal-tag-name changes.
 ///
 /// Address-only changes are ignored: layout changes between innocent
 /// rebuilds are not behavior changes.
@@ -524,6 +950,40 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                     );
                 }
 
+                // Signature diffing (schema v2 contracts only; v1
+                // contracts have no signatures to diff against).
+                if old.schema_version >= 2 {
+                    match (group_signature(old_syms), group_signature(new_syms)) {
+                        (Some(old_sig), Some(new_sig)) => {
+                            for (severity, change, detail) in compare_signatures(old_sig, new_sig) {
+                                push(severity, identity, change, detail, &mut changes);
+                            }
+                        }
+                        (Some(old_sig), None) => {
+                            push(
+                                "suspicious",
+                                identity,
+                                "signature_unverifiable",
+                                format!(
+                                    "signature unverifiable (no debug info for new binary): was {}",
+                                    old_sig.display()
+                                ),
+                                &mut changes,
+                            );
+                        }
+                        (None, Some(new_sig)) => {
+                            push(
+                                "compatible",
+                                identity,
+                                "signature_available",
+                                format!("signature now available: {}", new_sig.display()),
+                                &mut changes,
+                            );
+                        }
+                        (None, None) => {}
+                    }
+                }
+
                 if changes.len() == before {
                     unchanged += 1;
                 }
@@ -563,6 +1023,10 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
         format: new.source.format.clone(),
         contract_file: old.source.file.clone(),
         contract_format: old.source.format.clone(),
+        signature_coverage: SignatureCoverage {
+            contract: contract_coverage(old),
+            current: contract_coverage(new),
+        },
         summary,
         changes,
     }
@@ -581,6 +1045,13 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
     out.push_str(&format!(
         "{} ({}) against contract from {} ({})\n",
         report.file, report.format, report.contract_file, report.contract_format
+    ));
+    out.push_str(&format!(
+        "Signatures: {}/{} exported functions in contract, {}/{} in new binary\n",
+        report.signature_coverage.contract.signatures,
+        report.signature_coverage.contract.functions,
+        report.signature_coverage.current.signatures,
+        report.signature_coverage.current.functions
     ));
     for (severity, title) in [
         ("breaking", "BREAKING"),
@@ -625,6 +1096,13 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
         "# kawim verify: `{}` against contract from `{}`\n\n",
         escape(&report.file),
         escape(&report.contract_file)
+    ));
+    out.push_str(&format!(
+        "Signatures: {}/{} exported functions in contract, {}/{} in new binary.\n\n",
+        report.signature_coverage.contract.signatures,
+        report.signature_coverage.contract.functions,
+        report.signature_coverage.current.signatures,
+        report.signature_coverage.current.functions
     ));
     out.push_str(&format!(
         "**{} breaking, {} suspicious, {} compatible, {} unchanged** — {}\n",
@@ -677,6 +1155,7 @@ mod tests {
             arch: Some("x86_64".to_string()),
             size: 64,
             constants: vec![Constant(0x1000)],
+            signature: None,
         }
     }
 
@@ -688,6 +1167,7 @@ mod tests {
             source: ContractSource {
                 file: "libfoo.so".to_string(),
                 format: "ELF".to_string(),
+                debug_info: Some(DebugInfoSummary::none(1)),
             },
             symbols,
         }
@@ -808,7 +1288,7 @@ mod tests {
         symbol.constants = vec![Constant(0x1000), Constant(0xdead_beef)];
         let original = contract(vec![symbol]);
         let yaml = original.to_yaml().unwrap();
-        assert!(yaml.contains("schema_version: 1"), "yaml was:\n{yaml}");
+        assert!(yaml.contains("schema_version: 2"), "yaml was:\n{yaml}");
         assert!(yaml.contains("0xdeadbeef"), "yaml was:\n{yaml}");
         // No absolute paths or timestamps: reproducible output.
         assert!(!yaml.contains("/home/"), "yaml was:\n{yaml}");
@@ -852,6 +1332,193 @@ symbols:
             vec![Constant(0x1000), Constant(0x2000)]
         );
         assert!(parsed.symbols[0].default_version);
+    }
+
+    fn sig(return_type: &str, params: &[(&str, &str, &str, bool)]) -> Signature {
+        Signature {
+            source: "dwarf".to_string(),
+            matched_by: "address".to_string(),
+            class: None,
+            return_type: return_type.to_string(),
+            return_declared_type: return_type.to_string(),
+            return_type_resolved: true,
+            parameters: params
+                .iter()
+                .map(
+                    |(name, ty, declared, resolved)| crate::signature::Parameter {
+                        name: name.to_string(),
+                        ty: ty.to_string(),
+                        declared_type: declared.to_string(),
+                        resolved: *resolved,
+                    },
+                )
+                .collect(),
+            variadic: false,
+            calling_convention: None,
+        }
+    }
+
+    fn csym_sig(name: &str, signature: Signature) -> ContractSymbol {
+        let mut symbol = csym(name);
+        symbol.signature = Some(signature);
+        symbol
+    }
+
+    #[test]
+    fn signature_type_change_is_breaking_both_differ_rule() {
+        let old = contract(vec![csym_sig(
+            "process",
+            sig("int", &[("input", "const char*", "const char*", true)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "process",
+            sig("int", &[("input", "char*", "char*", true)]),
+        )]);
+        let report = compare_contracts(&old, &new);
+        assert_eq!(severities(&report), vec![("breaking", "signature_changed")]);
+    }
+
+    #[test]
+    fn signature_internal_tag_rename_is_compatible() {
+        // Declared typedef unchanged, canonical internal tag renamed.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig(
+                "int",
+                &[("ctx", "struct bn_mont_ctx_st*", "BN_MONT_CTX*", true)],
+            ),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig(
+                "int",
+                &[("ctx", "struct bn_mont_ctx2_st*", "BN_MONT_CTX*", true)],
+            ),
+        )]);
+        let report = compare_contracts(&old, &new);
+        assert_eq!(report.summary.breaking, 0);
+        assert_eq!(severities(&report), vec![("compatible", "signature_note")]);
+    }
+
+    #[test]
+    fn signature_typedef_rename_and_unresolved_rules() {
+        // Typedef renamed, same underlying type: compatible.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "unsigned long", "size_t", true)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "unsigned long", "my_size_t", true)]),
+        )]);
+        let report = compare_contracts(&old, &new);
+        assert_eq!(report.summary.breaking, 0);
+
+        // Unresolved vs resolved with different text: suspicious.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "size_t", "size_t", false)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "unsigned long", "size_t", true)]),
+        )]);
+        let report = compare_contracts(&old, &new);
+        assert_eq!(
+            severities(&report),
+            vec![("suspicious", "signature_unverifiable")]
+        );
+
+        // Identical text, both unresolved: no change (documented
+        // trade-off in the design doc).
+        let report = compare_contracts(&old, &old.clone());
+        assert!(report.changes.is_empty());
+    }
+
+    #[test]
+    fn signature_count_variadic_calling_class_breaking() {
+        let base = sig("int", &[("a", "int", "int", true)]);
+        let mut more_params = base.clone();
+        more_params.parameters.push(crate::signature::Parameter {
+            name: "b".to_string(),
+            ty: "int".to_string(),
+            declared_type: "int".to_string(),
+            resolved: true,
+        });
+        let mut variadic = base.clone();
+        variadic.variadic = true;
+        let mut cdecl = base.clone();
+        cdecl.calling_convention = Some("cdecl".to_string());
+        let mut stdcall = base.clone();
+        stdcall.calling_convention = Some("stdcall".to_string());
+        let mut class_a = base.clone();
+        class_a.class = Some("demo::Widget".to_string());
+        let mut class_b = base.clone();
+        class_b.class = Some("demo::Gadget".to_string());
+
+        for (old_sig, new_sig) in [
+            (base.clone(), more_params),
+            (base.clone(), variadic),
+            (cdecl, stdcall),
+            (class_a, class_b),
+        ] {
+            let report = compare_contracts(
+                &contract(vec![csym_sig("f", old_sig)]),
+                &contract(vec![csym_sig("f", new_sig)]),
+            );
+            assert_eq!(
+                severities(&report),
+                vec![("breaking", "signature_changed")],
+                "{:?}",
+                report.changes
+            );
+        }
+    }
+
+    #[test]
+    fn signature_present_absent_transitions() {
+        let with = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let without = contract(vec![csym("f")]);
+        let report = compare_contracts(&with, &without);
+        assert_eq!(
+            severities(&report),
+            vec![("suspicious", "signature_unverifiable")]
+        );
+        let report = compare_contracts(&without, &with);
+        assert_eq!(
+            severities(&report),
+            vec![("compatible", "signature_available")]
+        );
+    }
+
+    #[test]
+    fn conflicting_group_signatures_are_malformed() {
+        let yaml = "schema_version: 2
+tool: kawim
+tool_version: 0.3.0
+source: {file: libfoo.so, format: ELF}
+symbols:
+- name: foo
+  kind: function
+  binding: global
+  version: FOO_1.0
+  default_version: true
+  arch: x86_64
+  size: 16
+  constants: []
+  signature: {source: dwarf, matched_by: address, class: null, return_type: int, return_declared_type: int, return_type_resolved: true, parameters: [], variadic: false, calling_convention: null}
+- name: foo
+  kind: function
+  binding: global
+  version: FOO_2.0
+  default_version: false
+  arch: x86_64
+  size: 16
+  constants: []
+  signature: {source: dwarf, matched_by: address, class: null, return_type: long, return_declared_type: long, return_type_resolved: true, parameters: [], variadic: false, calling_convention: null}
+";
+        let err = parse_contract(yaml).unwrap_err();
+        assert!(err.to_string().contains("conflicting signatures"), "{err}");
     }
 
     #[test]
