@@ -1,0 +1,96 @@
+# kawim — plan
+
+Behavioral contract diffing for closed-source binaries: given two versions
+of a vendor library (`.so` / `.dll` / `.dylib`) with no source code, report
+what changed in its public behavior and whether the change breaks callers.
+
+A hash says "the file changed". kawim aims to say "the file changed, and
+`InitDevice` now rejects input it used to accept".
+
+## Honest technical notes
+
+These constrain every phase; the tool must never claim more than it proves.
+
+- **Exported symbols are only the surface.** Names, addresses, sizes, and
+  GNU symbol versions are reliably extractable. Parameter types, return
+  types, struct layouts/sizes, and pre/postconditions are *not* in the
+  export table. They require debug info (DWARF on ELF/Mach-O, PDB on PE)
+  when present, or disassembly heuristics that are approximate by nature.
+  Contract fields must record where each fact came from and how confident
+  it is.
+- **goblin already parses ELF, PE, and Mach-O**, so cross-platform
+  `inspect` is in the MVP. LIEF is not needed unless goblin proves
+  insufficient for a specific structure.
+- **Addresses are not behavior.** `st_value`/RVA/offset change between
+  builds for innocent reasons (relinking). Diffing must treat address and
+  size changes as weak signals, not breaking changes by themselves.
+- **Symbolic execution (angr) and fuzzing (AFL++) are optional depth**,
+  not prerequisites. They produce witnesses/preconditions for a few
+  functions at high cost; the product must be useful without them.
+- **Malformed input must never panic.** Vendor binaries can be truncated,
+  packed, or hostile. Every parser error becomes a clean error message.
+
+## Phases
+
+### Phase 0 — Setup ✅
+Repository, Rust toolchain, CI skeleton. Cost: 0.
+
+### Phase 1 — MVP: `inspect` ✅
+- `kawim inspect <file> [--filter <text>] [--json]`
+- Exported symbols for ELF (defined, global/weak, default/protected
+  visibility, GNU versions), PE (named exports), Mach-O (export trie,
+  including fat binaries).
+- Deterministic sorted output, stable JSON schema, graceful errors,
+  tests including malformed/truncated inputs.
+- Verified: symbol counts match `nm -D --defined-only` on libc/libz.
+
+### Phase 2 — Cross-platform ✅
+ELF, PE, and Mach-O (including fat binaries) work from the MVP via
+goblin; CI runs on Linux, Windows, and macOS.
+
+### Phase 3 — Contract extraction ✅ (v0.2.0)
+- `kawim extract <file> [--output foo.contract.yaml] [--filter <text>]`
+- Contract schema v1 (YAML, deterministic: no timestamps, basename
+  only): per-symbol name, kind, binding, GNU version + default flag,
+  arch, size, and immediate constants from x86/x86-64 disassembly
+  (iced-x86), mapped through ELF PT_LOAD segments, PE sections, and
+  Mach-O segments. Non-x86/object/version symbols record no constants.
+- Still open: DWARF/PDB parsing when debug info exists (real
+  signatures and struct sizes, marked as debug-info-derived), and
+  constants for ARM64.
+
+### Phase 4 — Verify & diff ✅ (v0.2.0)
+- `kawim verify <new> --against foo.contract.yaml [--format text|markdown|json]`
+- Classification: breaking (symbol removed, kind changed, default GNU
+  version lost), suspicious (size/constants/binding/version-set
+  changed), compatible (symbol/constants added). Address-only changes
+  ignored.
+- Exit codes for CI: 0 = ok, 2 = breaking, 1 = error.
+- Still open: diffing two real versions of one library at scale
+  (e.g. OpenSSL 1.1 vs 3.0) and tuning classification against human
+  judgment; signature diffing once DWARF/PDB lands.
+
+### Phase 5 — Deeper analysis (optional, planned)
+- Symbolic execution (angr) for preconditions on selected functions.
+- Guided fuzzing (AFL++) to collect witness inputs.
+- Only if Phases 1–4 have users asking for it. Not required for the
+  tool to be useful, and not part of the current release.
+
+### Phase 6 — Distribution (planned)
+GitHub Releases with per-platform binaries + SHA256, Homebrew tap,
+winget/Scoop, crates.io if a library API stabilizes. No paid code signing
+initially; open source + checksums are the trust story.
+
+### Phase 7 — Funding (parallel, after MVP)
+NLnet/NGI Zero grant application (open tooling for supply-chain binary
+auditing), GitHub Sponsors, Open Collective.
+
+### Phase 8 — Commercial (after launch)
+Pro reports/policy features, paid vendor-update audits, enterprise
+support. Only after evidence of demand; the open core stays free.
+
+## Non-goals
+
+- Antivirus/malware detection, exploitation, decompilation to source.
+- Supporting static archives (`.a`/`.lib`) before shared libraries work.
+- Guessing signatures and presenting guesses as facts.
