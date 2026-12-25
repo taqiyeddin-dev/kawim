@@ -55,9 +55,10 @@ goblin; CI runs on Linux, Windows, and macOS.
   arch, size, and immediate constants from x86/x86-64 disassembly
   (iced-x86), mapped through ELF PT_LOAD segments, PE sections, and
   Mach-O segments. Non-x86/object/version symbols record no constants.
-- Still open: DWARF/PDB parsing when debug info exists (real
-  signatures and struct sizes, marked as debug-info-derived), and
-  constants for ARM64.
+- DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b).
+  Still open: PDB parsing (v0.4), split DWARF (v0.3.x), struct
+  sizes/layouts, and constants for ARM64. Design:
+  [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
 ### Phase 4 — Verify & diff ✅ (v0.2.0)
 - `kawim verify <new> --against foo.contract.yaml [--format text|markdown|json]`
@@ -68,7 +69,27 @@ goblin; CI runs on Linux, Windows, and macOS.
 - Exit codes for CI: 0 = ok, 2 = breaking, 1 = error.
 - Still open: diffing two real versions of one library at scale
   (e.g. OpenSSL 1.1 vs 3.0) and tuning classification against human
-  judgment; signature diffing once DWARF/PDB lands.
+  judgment.
+
+### Phase 4b — DWARF signatures ✅ (v0.3.0, local; publishing after review + green CI)
+- Contract schema v2 (`verify` still accepts v1): per-symbol
+  signature with source/match provenance, class, return and
+  parameter types as resolved canonical + declared strings with
+  explicit `resolved` flags, variadic, calling convention.
+- DWARF via gimli+goblin: ELF embedded (incl. compressed sections),
+  Mach-O `__DWARF`/`.dSYM` auto-discovery, `--debug-info` external
+  files. Matching by linkage name, then address (`.debug_addr`
+  addrx resolved, ICF guard), then unique C name. Assembly
+  subprograms are not signatures. Coverage N/M always reported.
+- `inspect --signatures`; atomic contract writes; signature
+  classification with the both-differ rule (no false breaking on
+  typedef/internal-tag renames; unresolved = suspicious).
+- Verified: C/C++ fixtures gcc+clang × -O0/-O2 at 100% coverage,
+  gcc-vs-clang zero signature changes, OpenSSL 3.0.13 debug build
+  libcrypto 5366/5377 (99.80%) and libssl 517/517, stripped verify
+  0 breaking. Mach-O fixture + dSYM checked in and tested.
+- Still open: PDB (v0.4), split DWARF (v0.3.x), ARM64 constants,
+  struct layout diffing.
 
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.
