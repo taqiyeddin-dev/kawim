@@ -116,7 +116,7 @@ fn extract_then_verify_self_is_ok() {
         String::from_utf8_lossy(&out.stderr)
     );
     let yaml = std::fs::read_to_string(&contract).unwrap();
-    assert!(yaml.contains("schema_version: 1"), "yaml was:\n{yaml}");
+    assert!(yaml.contains("schema_version: 2"), "yaml was:\n{yaml}");
     assert!(yaml.contains("tool: kawim"), "yaml was:\n{yaml}");
 
     let out = kawim()
@@ -220,7 +220,7 @@ fn extract_to_stdout_is_yaml() {
     let out = kawim().arg("extract").arg(&exe).output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("schema_version: 1"), "stdout was: {stdout}");
+    assert!(stdout.contains("schema_version: 2"), "stdout was: {stdout}");
     // Basename only, never an absolute path in the contract.
     assert!(!stdout.contains("/home/"), "stdout was: {stdout}");
 }
