@@ -1,6 +1,6 @@
 [package]
 name = "kawim"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Behavioral contract diffing for closed-source binaries"
 license = "MIT OR Apache-2.0"
@@ -9,6 +9,8 @@ repository = "https://github.com/taqiyeddin-dev/kawim"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gimli = "0.32"
 goblin = "0.9"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
 serde = { version = "1", features = ["derive"] }

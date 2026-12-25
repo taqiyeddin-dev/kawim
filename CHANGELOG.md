@@ -3,6 +3,35 @@
 All notable changes to kawim are documented here. This project is an
 initial MVP, not the final product.
 
+## 0.3.0
+
+- DWARF function signatures: `kawim extract` now writes contract
+  schema v2 with per-symbol signatures when DWARF debug info is
+  present (ELF embedded including compressed sections, Mach-O
+  `__DWARF`/`.dSYM` auto-discovery, or `--debug-info <path>`), plus
+  debug-info provenance and signature coverage in
+  `source.debug_info`. Schema v1 contracts remain readable by
+  `verify` (signature diffing skipped for them).
+- Signatures record source/match provenance, containing class,
+  return and parameter types as resolved canonical + declared
+  strings with explicit `resolved` flags, and the variadic flag.
+  Typedefs resolve for comparison and are preserved for display;
+  `restrict` is declared-only. Assembly subprograms do not count
+  as signatures.
+- `kawim verify` classifies signature changes: breaking (parameter
+  count, variadic, calling convention, class, or a type where both
+  declared and canonical types differ and both sides resolved),
+  suspicious (signature unverifiable — stripped binary or
+  unresolved type), compatible (signature newly available,
+  parameter/typedef renames, restrict-only and internal-tag-name
+  changes). Coverage is reported in text, Markdown, and JSON.
+- `kawim inspect --signatures [--debug-info <path>]`: list exported
+  symbols with DWARF signatures and coverage. Default inspect
+  output and JSON schema are unchanged.
+- Contract files are written atomically. `--pdb` is a clean error
+  in v0.3 (PDB extraction planned for v0.4); split DWARF
+  (`.dwp`/`.dwo`) is a clean error (planned for v0.3.x).
+
 ## 0.2.0
 
 - `kawim extract <file> [--output <file>] [--filter <text>]`: extract a
