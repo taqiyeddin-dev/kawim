@@ -1,0 +1,675 @@
+//! kawim — behavioral contract diffing for closed-source binaries.
+//!
+//! Operations: inspecting the exported symbols of a binary (ELF, PE, or
+//! Mach-O), extracting a YAML behavioral contract from it, and verifying
+//! a newer binary against a contract. This is an initial MVP, not the
+//! final product: comparison covers exported symbols, GNU versions,
+//! sizes, and immediate constants from x86 disassembly — not parameter
+//! types, struct layouts, or preconditions. See `PLAN.md`.
+
+mod contract;
+
+pub use contract::{
+    compare_contracts, extract, extract_bytes, parse_contract, render_verify_markdown,
+    render_verify_text, verify, Change, Constant, Contract, ContractSource, ContractSymbol,
+    Summary, VerifyReport, CONTRACT_SCHEMA_VERSION,
+};
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use anyhow::{anyhow, Context, Result};
+use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STT_OBJECT};
+use goblin::mach::{Mach, SingleArch};
+use goblin::Object;
+use serde::Serialize;
+
+/// One exported symbol.
+///
+/// Field names and types are the JSON schema; they are kept stable within
+/// the 0.x series. `address` is the symbol value as stored in the file
+/// (ELF `st_value`, PE RVA, Mach-O export offset) — it is *not* a runtime
+/// address after relocation/ASLR. `size` is 0 when the format does not
+/// record a size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Symbol {
+    pub name: String,
+    pub address: u64,
+    pub size: u64,
+    /// "function", "object", "ifunc", "export", or "other".
+    pub kind: String,
+    /// "global", "weak", or "unknown" when the format has no binding.
+    pub binding: String,
+    /// GNU symbol version (e.g. `GLIBC_2.2.5`) when present, else null.
+    pub version: Option<String>,
+    /// For versioned ELF symbols: true for the default version (`@@`),
+    /// false for a non-default compatibility version (`@`). True when
+    /// there is no version.
+    pub default_version: bool,
+    /// Architecture slice for fat Mach-O binaries (e.g. "arm64",
+    /// "x86_64"), else null.
+    pub arch: Option<String>,
+}
+
+/// Result of inspecting one file. This is the `--json` output schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub file: String,
+    /// "ELF", "PE", "Mach-O", or "Mach-O (fat)".
+    pub format: String,
+    pub count: usize,
+    pub symbols: Vec<Symbol>,
+}
+
+/// Inspect the exported symbols of the binary at `path`.
+///
+/// `filter`, when given, keeps only symbols whose name contains it
+/// (case-sensitive substring match).
+pub fn inspect(path: &Path, filter: Option<&str>) -> Result<Report> {
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))?;
+    let mut report =
+        inspect_bytes(&bytes).with_context(|| format!("cannot parse '{}'", path.display()))?;
+    report.file = path.display().to_string();
+    if let Some(filter) = filter {
+        report.symbols.retain(|s| s.name.contains(filter));
+        report.count = report.symbols.len();
+    }
+    Ok(report)
+}
+
+/// Inspect exported symbols from raw bytes. `file` in the report is empty;
+/// callers that know a path should use [`inspect`] instead.
+pub fn inspect_bytes(bytes: &[u8]) -> Result<Report> {
+    let (format, entries) = analyze_bytes(bytes)?;
+    let symbols: Vec<Symbol> = entries.into_iter().map(|e| e.symbol).collect();
+    Ok(Report {
+        file: String::new(),
+        format,
+        count: symbols.len(),
+        symbols,
+    })
+}
+
+/// One exported symbol plus contract-extraction data that `inspect`
+/// does not report.
+pub(crate) struct Entry {
+    pub symbol: Symbol,
+    /// Architecture detected for the whole file/slice, when known.
+    /// `symbol.arch` is only set for fat Mach-O (inspect back-compat);
+    /// contracts record the detected architecture whenever known.
+    pub detected_arch: Option<String>,
+    /// Immediate constants from x86/x86-64 disassembly of the function
+    /// body; empty for non-x86, non-function, or unmappable symbols.
+    pub constants: Vec<u64>,
+}
+
+/// Parse a binary and return its format and exported-symbol entries,
+/// deterministically sorted and deduplicated.
+pub(crate) fn analyze_bytes(bytes: &[u8]) -> Result<(String, Vec<Entry>)> {
+    let object =
+        Object::parse(bytes).map_err(|e| anyhow!("unsupported or malformed binary: {e}"))?;
+    let (format, mut entries) = match object {
+        Object::Elf(elf) => ("ELF".to_string(), elf_exports(bytes, &elf)),
+        Object::PE(pe) => ("PE".to_string(), pe_exports(bytes, &pe)),
+        Object::Mach(mach) => mach_exports(&mach)?,
+        Object::Archive(_) => {
+            return Err(anyhow!(
+                "static archives (.a/.lib) are not supported yet; inspect a shared library or executable"
+            ))
+        }
+        Object::Unknown(magic) => {
+            return Err(anyhow!(
+                "unrecognized file format (magic {magic:#06x}); expected ELF, PE, or Mach-O"
+            ))
+        }
+        _ => return Err(anyhow!("unsupported binary format")),
+    };
+    entries.sort_by(|a, b| {
+        symbol_order(&a.symbol, &b.symbol).then_with(|| a.constants.cmp(&b.constants))
+    });
+    entries.dedup_by(|a, b| a.symbol == b.symbol);
+    Ok((format, entries))
+}
+
+fn symbol_order(a: &Symbol, b: &Symbol) -> std::cmp::Ordering {
+    a.name
+        .cmp(&b.name)
+        .then(a.arch.cmp(&b.arch))
+        .then(a.version.cmp(&b.version))
+        .then(a.address.cmp(&b.address))
+        .then(a.size.cmp(&b.size))
+        .then(a.kind.cmp(&b.kind))
+        .then(a.binding.cmp(&b.binding))
+        .then(b.default_version.cmp(&a.default_version))
+}
+
+#[cfg(test)]
+fn sort_and_dedupe(symbols: &mut Vec<Symbol>) {
+    symbols.sort_by(symbol_order);
+    symbols.dedup();
+}
+
+/// Maximum function-body bytes disassembled per symbol for constants.
+/// Bounds work on hostile/huge symbols; real functions are far smaller.
+const MAX_SCAN_BYTES: usize = 64 * 1024;
+/// Maximum constants kept per symbol (deterministic: smallest values
+/// after sorting; see README).
+const MAX_CONSTANTS: usize = 64;
+/// Scan cap when the format does not record a function size (PE/Mach-O).
+const UNKNOWN_SIZE_SCAN_CAP: usize = 512;
+
+/// Collect immediate constants from x86/x86-64 machine code.
+///
+/// Trivial values are excluded: immediates with magnitude <= 255
+/// (small counts, offsets, -1, ...) are noise for contract diffing.
+/// Memory displacements are *not* collected — they are mostly layout
+/// addresses that change between innocent rebuilds. Decoding stops at
+/// the first invalid instruction; when `stop_at_ret` is set (unknown
+/// function size), it also stops after the first `ret`/`int3`.
+fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> Vec<u64> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+    let mut decoder = Decoder::new(bitness, code, DecoderOptions::NONE);
+    let mut found = BTreeSet::new();
+    while decoder.can_decode() {
+        let instr = decoder.decode();
+        if instr.is_invalid() {
+            break;
+        }
+        for i in 0..instr.op_count() {
+            match instr.op_kind(i) {
+                OpKind::Immediate8
+                | OpKind::Immediate8_2nd
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64 => {
+                    let value = instr.immediate(i);
+                    let signed = value as i64;
+                    // All-ones masks (0xffff, 0xffffffff) are the -1
+                    // idiom at 16/32-bit width, not magic constants.
+                    let all_ones = matches!(value, 0xffff | 0xffff_ffff);
+                    if !all_ones && value > 255 && !(-255..0).contains(&signed) {
+                        found.insert(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if stop_at_ret && matches!(instr.mnemonic(), Mnemonic::Ret | Mnemonic::Int3) {
+            break;
+        }
+    }
+    found.into_iter().take(MAX_CONSTANTS).collect()
+}
+
+/// Slice `bytes[offset..offset+len]` with all arithmetic checked.
+fn checked_slice(bytes: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+    let offset = usize::try_from(offset).ok()?;
+    let len = usize::try_from(len).ok()?;
+    bytes.get(offset..offset.checked_add(len)?)
+}
+
+fn elf_arch(e_machine: u16) -> Option<&'static str> {
+    // ELF e_machine values.
+    match e_machine {
+        62 => Some("x86_64"),
+        3 => Some("i386"),
+        183 => Some("arm64"),
+        40 => Some("arm"),
+        243 => Some("riscv64"),
+        21 => Some("ppc64"),
+        20 => Some("ppc"),
+        _ => None,
+    }
+}
+
+fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
+    let detected_arch = elf_arch(elf.header.e_machine).map(str::to_string);
+    let bitness = match elf.header.e_machine {
+        62 => Some(64),
+        3 => Some(32),
+        _ => None,
+    };
+    // Map GNU version index -> version name, from the verdef section.
+    let mut versions: HashMap<u16, String> = HashMap::new();
+    if let Some(verdef) = &elf.verdef {
+        for def in verdef.iter() {
+            // First aux entry is the version name itself; later entries are
+            // parent versions. Skip the base definition (the file's own
+            // SONAME, flagged VER_FLG_BASE = 0x1).
+            if def.vd_flags & 0x1 != 0 {
+                continue;
+            }
+            if let Some(aux) = def.iter().next() {
+                if let Some(name) = elf.dynstrtab.get_at(aux.vda_name) {
+                    versions.insert(def.vd_ndx, name.to_string());
+                }
+            }
+        }
+    }
+    // Per-symbol version indices, parallel to dynsyms.
+    let versym: Vec<(u16, bool)> = match &elf.versym {
+        Some(section) => section
+            .iter()
+            .map(|v| (v.version(), v.is_hidden()))
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for (i, sym) in elf.dynsyms.iter().enumerate() {
+        // Exported = defined here (not an undefined import), with global or
+        // weak binding. Local symbols are not part of the public interface.
+        if sym.st_shndx == 0 {
+            continue; // SHN_UNDEF: imported, not exported
+        }
+        let binding = match sym.st_bind() {
+            STB_GLOBAL => "global",
+            STB_WEAK => "weak",
+            _ => continue,
+        };
+        let kind = match sym.st_type() {
+            STT_FUNC => "function",
+            STT_OBJECT => "object",
+            STT_GNU_IFUNC => "ifunc",
+            // NOTYPE/COMMON/etc. can still be real exports (e.g. assembly
+            // symbols); keep them but label honestly.
+            _ => "other",
+        };
+        let name = match elf.dynstrtab.get_at(sym.st_name) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => continue,
+        };
+        // Visibility: hidden/internal symbols are not exported even if
+        // present in .dynsym. st_other low 2 bits: 0=default,1=internal,
+        // 2=hidden,3=protected (protected is still exported).
+        let visibility = sym.st_other & 0x3;
+        if visibility == 1 || visibility == 2 {
+            continue;
+        }
+        let (version, default_version) = match versym.get(i) {
+            Some((idx, hidden)) => (versions.get(idx).cloned(), !hidden),
+            None => (None, true),
+        };
+        // Version-definition symbols (e.g. an ABS symbol literally named
+        // "GLIBC_2.10") are metadata, not callable interface; label them
+        // honestly instead of "object". They are kept because their
+        // removal is a real compatibility signal, and because tools like
+        // `nm -D --defined-only` count them.
+        let kind = if sym.st_shndx == 0xfff1 && version.as_deref() == Some(name.as_str()) {
+            "version"
+        } else {
+            kind
+        };
+        // Constants: only for x86/x86-64 functions with a recorded
+        // size, mapped through PT_LOAD segments (st_value is a virtual
+        // address, not a file offset).
+        let constants = match bitness {
+            Some(bitness) if (kind == "function" || kind == "ifunc") && sym.st_size > 0 => {
+                let code = elf
+                    .program_headers
+                    .iter()
+                    .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD)
+                    .find_map(|ph| {
+                        let delta = sym.st_value.checked_sub(ph.p_vaddr)?;
+                        if delta >= ph.p_filesz {
+                            return None;
+                        }
+                        let offset = ph.p_offset.checked_add(delta)?;
+                        let len = sym
+                            .st_size
+                            .min(ph.p_filesz - delta)
+                            .min(MAX_SCAN_BYTES as u64);
+                        checked_slice(bytes, offset, len)
+                    });
+                match code {
+                    Some(code) => extract_constants(code, bitness, false),
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        out.push(Entry {
+            symbol: Symbol {
+                name,
+                address: sym.st_value,
+                size: sym.st_size,
+                kind: kind.to_string(),
+                binding: binding.to_string(),
+                version,
+                default_version,
+                arch: None,
+            },
+            detected_arch: detected_arch.clone(),
+            constants,
+        });
+    }
+    out
+}
+
+fn pe_arch(machine: u16) -> Option<&'static str> {
+    // COFF machine types.
+    match machine {
+        0x8664 => Some("x86_64"),
+        0x014c => Some("i386"),
+        0xaa64 => Some("arm64"),
+        0x01c0 | 0x01c4 => Some("arm"),
+        _ => None,
+    }
+}
+
+fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
+    let machine = pe.header.coff_header.machine;
+    let detected_arch = pe_arch(machine).map(str::to_string);
+    let bitness = match machine {
+        0x8664 => Some(64),
+        0x014c => Some(32),
+        _ => None,
+    };
+    // Sorted export RVAs, to cap the scan of a function whose size the
+    // format does not record at the next export.
+    let mut rvas: Vec<u64> = pe.exports.iter().map(|e| e.rva as u64).collect();
+    rvas.sort_unstable();
+    rvas.dedup();
+
+    pe.exports
+        .iter()
+        .filter_map(|export| {
+            // Ordinal-only exports have no name; a contract diff needs
+            // names, so skip them rather than inventing one.
+            let name = export.name?;
+            if name.is_empty() {
+                return None;
+            }
+            let rva = export.rva as u64;
+            // Constants: x86/x86-64 only, not for forwarded exports
+            // (their "code" is a forwarder string), and only when the
+            // RVA lands in an executable section (data exports would
+            // otherwise decode as garbage constants).
+            let constants = match bitness {
+                Some(bitness) if export.reexport.is_none() => {
+                    let section = pe.sections.iter().find(|sec| {
+                        let start = sec.virtual_address as u64;
+                        let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+                        rva >= start && rva < start.saturating_add(span)
+                    });
+                    let executable = section
+                        .map(|sec| sec.characteristics & 0x2000_0000 != 0)
+                        .unwrap_or(false);
+                    if !executable {
+                        Vec::new()
+                    } else {
+                        let next = rvas.iter().copied().find(|&other| other > rva);
+                        let mut cap = UNKNOWN_SIZE_SCAN_CAP as u64;
+                        if let Some(next) = next {
+                            cap = cap.min(next - rva);
+                        }
+                        if export.size > 0 {
+                            cap = cap.min(export.size as u64);
+                        }
+                        let code = export.offset.and_then(|offset| {
+                            // Do not scan past the section's raw data.
+                            if let Some(sec) = section {
+                                let raw_end =
+                                    sec.pointer_to_raw_data as u64 + sec.size_of_raw_data as u64;
+                                let remaining = raw_end.saturating_sub(offset as u64);
+                                cap = cap.min(remaining);
+                            }
+                            checked_slice(bytes, offset as u64, cap).or_else(|| bytes.get(offset..))
+                        });
+                        match code {
+                            Some(code) => extract_constants(
+                                &code[..code.len().min(cap as usize)],
+                                bitness,
+                                true,
+                            ),
+                            None => Vec::new(),
+                        }
+                    }
+                }
+                _ => Vec::new(),
+            };
+            Some(Entry {
+                symbol: Symbol {
+                    name: name.to_string(),
+                    // RVA is the stable in-file address; file offset varies
+                    // with section layout.
+                    address: rva,
+                    size: export.size as u64,
+                    kind: "export".to_string(),
+                    binding: "global".to_string(),
+                    version: None,
+                    default_version: true,
+                    arch: None,
+                },
+                detected_arch: detected_arch.clone(),
+                constants,
+            })
+        })
+        .collect()
+}
+
+fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
+    fn from_macho(macho: &goblin::mach::MachO<'_>, arch: Option<String>) -> Result<Vec<Entry>> {
+        let exports = macho
+            .exports()
+            .map_err(|e| anyhow!("cannot read Mach-O export trie: {e}"))?;
+        let cputype = macho.header.cputype;
+        let detected_arch = arch
+            .clone()
+            .or_else(|| Some(arch_name(cputype)).filter(|a| !a.starts_with("cpu-")));
+        let bitness = match cputype {
+            0x0100_0007 => Some(64), // x86_64
+            7 => Some(32),           // i386
+            _ => None,
+        };
+        // Sorted export offsets, to cap scans at the next export.
+        let mut offsets: Vec<u64> = exports.iter().map(|e| e.offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        // Base vmaddr: export-trie offsets are relative to the Mach-O
+        // header address, so the absolute address is base + offset for
+        // executables whose __TEXT does not start at 0.
+        let base = macho
+            .segments
+            .iter()
+            .filter(|seg| seg.filesize > 0)
+            .map(|seg| seg.vmaddr)
+            .min()
+            .unwrap_or(0);
+
+        Ok(exports
+            .into_iter()
+            .filter(|e| !e.name.is_empty())
+            .map(|e| {
+                let constants = match bitness {
+                    // Only regular exports point at code in this file;
+                    // re-exports/stubs/thread-locals do not.
+                    Some(bitness)
+                        if matches!(e.info, goblin::mach::exports::ExportInfo::Regular { .. })
+                            && e.offset > 0 =>
+                    {
+                        let next = offsets.iter().copied().find(|&o| o > e.offset);
+                        let mut cap = UNKNOWN_SIZE_SCAN_CAP as u64;
+                        if let Some(next) = next {
+                            cap = cap.min(next - e.offset);
+                        }
+                        if e.size > 0 {
+                            cap = cap.min(e.size as u64);
+                        }
+                        // Try the offset as an absolute vmaddr first,
+                        // then relative to the base vmaddr. Only scan
+                        // executable segments (VM_PROT_EXECUTE = 4).
+                        let code = [Some(e.offset), base.checked_add(e.offset)]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|addr| {
+                                macho.segments.iter().find_map(|seg| {
+                                    if seg.initprot & 4 == 0 {
+                                        return None;
+                                    }
+                                    let delta = addr.checked_sub(seg.vmaddr)?;
+                                    if delta >= seg.filesize {
+                                        return None;
+                                    }
+                                    let start = usize::try_from(delta).ok()?;
+                                    let end =
+                                        start.saturating_add(cap as usize).min(seg.data.len());
+                                    seg.data.get(start..end)
+                                })
+                            });
+                        match code {
+                            Some(code) => extract_constants(code, bitness, true),
+                            None => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                Entry {
+                    symbol: Symbol {
+                        name: e.name,
+                        address: e.offset,
+                        size: e.size as u64,
+                        kind: "export".to_string(),
+                        binding: "global".to_string(),
+                        version: None,
+                        default_version: true,
+                        arch: arch.clone(),
+                    },
+                    detected_arch: detected_arch.clone(),
+                    constants,
+                }
+            })
+            .collect())
+    }
+
+    match mach {
+        Mach::Binary(macho) => Ok(("Mach-O".to_string(), from_macho(macho, None)?)),
+        Mach::Fat(fat) => {
+            // Merge exports from every architecture slice, tagging each
+            // symbol with its slice architecture.
+            let mut all = Vec::new();
+            for (i, header) in fat.iter_arches().enumerate() {
+                let header = header.map_err(|e| anyhow!("cannot read fat Mach-O slice: {e}"))?;
+                let slice = fat
+                    .get(i)
+                    .map_err(|e| anyhow!("cannot read fat Mach-O slice: {e}"))?;
+                if let SingleArch::MachO(macho) = slice {
+                    all.extend(from_macho(&macho, Some(arch_name(header.cputype)))?);
+                }
+            }
+            Ok(("Mach-O (fat)".to_string(), all))
+        }
+    }
+}
+
+fn arch_name(cputype: u32) -> String {
+    // Mach-O CPU types (cputype with CPU_ARCH_ABI64 = 0x0100_0000 set).
+    match cputype {
+        0x0100_000c => "arm64".to_string(),
+        0x0200_000c => "arm64_32".to_string(),
+        0x0100_0007 => "x86_64".to_string(),
+        7 => "i386".to_string(),
+        12 => "arm".to_string(),
+        18 => "ppc".to_string(),
+        0x0100_0012 => "ppc64".to_string(),
+        other => format!("cpu-{other:#x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sym(name: &str, address: u64) -> Symbol {
+        Symbol {
+            name: name.to_string(),
+            address,
+            size: 0,
+            kind: "function".to_string(),
+            binding: "global".to_string(),
+            version: None,
+            default_version: true,
+            arch: None,
+        }
+    }
+
+    #[test]
+    fn sort_and_dedupe_is_deterministic() {
+        let mut v = vec![sym("b", 2), sym("a", 1), sym("b", 2), sym("a", 0)];
+        sort_and_dedupe(&mut v);
+        assert_eq!(v, vec![sym("a", 0), sym("a", 1), sym("b", 2)]);
+    }
+
+    #[test]
+    fn malformed_bytes_error_not_panic() {
+        assert!(inspect_bytes(b"this is not a binary at all").is_err());
+        assert!(inspect_bytes(b"").is_err());
+        // Truncated ELF header.
+        assert!(inspect_bytes(b"\x7fELF\x02\x01\x01\x00").is_err());
+        // ELF magic followed by garbage.
+        let mut junk = b"\x7fELF".to_vec();
+        junk.extend_from_slice(&[0xff; 128]);
+        assert!(inspect_bytes(&junk).is_err());
+    }
+
+    #[test]
+    fn constants_keep_magic_and_drop_trivial() {
+        // mov eax, 0xdeadbeef ; mov ecx, 5 ; xor edx, edx ; ret
+        let code = [
+            0xb8, 0xef, 0xbe, 0xad, 0xde, // mov eax, 0xdeadbeef
+            0xb9, 0x05, 0x00, 0x00, 0x00, // mov ecx, 5 (trivial, dropped)
+            0xba, 0xff, 0xff, 0xff, 0xff, // mov edx, -1 (trivial, dropped)
+            0xc3, // ret
+        ];
+        assert_eq!(extract_constants(&code, 64, false), vec![0xdead_beef]);
+        // Garbage/truncated code must not panic.
+        let _ = extract_constants(&[0xff, 0xff, 0xff], 64, true);
+        let _ = extract_constants(&[], 32, true);
+
+        // Cap: 200 distinct immediates keep exactly MAX_CONSTANTS.
+        let mut code = Vec::new();
+        for i in 0..200u32 {
+            code.push(0xb8); // mov eax, imm32
+            code.extend_from_slice(&(0x1000 + i).to_le_bytes());
+        }
+        code.push(0xc3);
+        assert_eq!(extract_constants(&code, 64, false).len(), MAX_CONSTANTS);
+    }
+
+    #[test]
+    fn json_schema_is_stable() {
+        let report = Report {
+            file: "libfoo.so".to_string(),
+            format: "ELF".to_string(),
+            count: 1,
+            symbols: vec![Symbol {
+                name: "InitDevice".to_string(),
+                address: 0x1234,
+                size: 64,
+                kind: "function".to_string(),
+                binding: "global".to_string(),
+                version: Some("FOO_1.0".to_string()),
+                default_version: true,
+                arch: None,
+            }],
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(value["file"], "libfoo.so");
+        assert_eq!(value["format"], "ELF");
+        assert_eq!(value["count"], 1);
+        let s = &value["symbols"][0];
+        assert_eq!(s["name"], "InitDevice");
+        assert_eq!(s["address"], 0x1234);
+        assert_eq!(s["size"], 64);
+        assert_eq!(s["kind"], "function");
+        assert_eq!(s["binding"], "global");
+        assert_eq!(s["version"], "FOO_1.0");
+        assert_eq!(s["default_version"], true);
+        assert!(s["arch"].is_null());
+    }
+}
