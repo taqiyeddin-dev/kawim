@@ -1,12 +1,9 @@
 # Design: DWARF/PDB signature extraction
 
-Status: **v0.3.0 (DWARF) implemented locally; v0.4 (PDB) still
-planned.** The spike amendments below are folded into the relevant
-sections. Implementation is complete only when every acceptance
-criterion in "Definition of done" passes; a partially working version
-is not released, merged to `main`, or described as ready. Local
-implementation is not a release: publishing waits for user review
-and green CI on Linux, Windows, and macOS.
+Status: **v0.3.0 (DWARF) implemented and published** (merged to `main`
+in PR #2 after Linux/Windows/macOS CI success; GitHub Release `v0.3.0`
+and crates.io publication followed); **v0.4 (PDB) still planned.** The
+spike amendments below are folded into the relevant sections.
 
 ## User principle
 
