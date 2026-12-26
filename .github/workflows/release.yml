@@ -1,0 +1,135 @@
+name: Release
+
+# Runs only when a version tag is pushed, e.g. v0.3.0.
+# Ordinary branch pushes and pull requests never trigger a release.
+on:
+  push:
+    tags:
+      - "v*"
+
+# Least privilege by default; only the publish job may write contents.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+          # macos-15 is arm64 (Apple Silicon); macos-15-intel is x86_64.
+          # Both are standard GitHub-hosted runner labels.
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          name="kawim-${GITHUB_REF_NAME}-${TARGET}"
+          mkdir -p "dist/${name}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp "target/release/kawim.exe" "dist/${name}/"
+          else
+            cp "target/release/kawim" "dist/${name}/"
+          fi
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          cd dist
+          if [ "${ARCHIVE_EXT}" = "zip" ]; then
+            powershell -NoProfile -Command \
+              "Compress-Archive -Path '${name}' -DestinationPath '${name}.zip'"
+          else
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -rf "${name}"
+          ls -l
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kawim-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum kawim-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="${version}" '
+            $0 == "## " version { capture = 1; next }
+            capture && /^## / { exit }
+            capture { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "No CHANGELOG section found for ${version}" >&2
+            exit 1
+          fi
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/kawim-* dist/SHA256SUMS \
+            --title "kawim ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            --verify-tag
