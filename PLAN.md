@@ -91,6 +91,17 @@ goblin; CI runs on Linux, Windows, and macOS.
 - Still open: PDB (v0.4), split DWARF (v0.3.x), ARM64 constants,
   struct layout diffing.
 
+### Phase 4c — Strict verify ✅ (v0.3.1, local; publishing after review + green CI)
+- Opt-in `--strict-signatures` on `verify`: signature findings that
+  are unverifiable (stripped new binary, unresolved differing types)
+  become breaking with exit 2, clearly marked as strict-reclassified
+  rather than proven changes. Default classification is unchanged.
+- `--min-signature-coverage <0-100>` gates the new binary's
+  signature coverage in the same release. Schema v1 / zero-signature
+  contracts with strict mode are an explicit error, never a vacuous
+  pass. Design:
+  [docs/design-strict-verify.md](docs/design-strict-verify.md).
+
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.
 - Guided fuzzing (AFL++) to collect witness inputs.

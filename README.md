@@ -60,7 +60,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.3.0 (inspect + extract + verify + DWARF signatures)
+## Status: v0.3.1 (inspect + extract + verify + DWARF signatures + strict verify)
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
@@ -86,7 +86,15 @@ Signatures come from DWARF only in v0.3: embedded `.debug_*` (ELF),
 to the binary), or an explicit `--debug-info <path>`. Stripped
 binaries simply have no signatures — coverage is always reported
 (`signatures for N/M exported functions`) and absence is classified
-as unverifiable, never as breaking. Not implemented yet (see
+as unverifiable, never as breaking by default. For CI gates that
+can demand debug info, `verify --strict-signatures` treats
+unverifiable signatures as breaking (exit 2, clearly marked as
+strict-reclassified, not proven changes), and
+`--min-signature-coverage <0-100>` gates the new binary's coverage.
+Strict mode against a contract with no signatures is an explicit
+error. Identical unresolved type text remains "no change" even in
+strict mode — a documented blind spot that avoids false positives
+on opaque types. Not implemented yet (see
 [PLAN.md](PLAN.md)): PDB signatures for PE (v0.4; `--pdb` is a clean
 error today), split DWARF `.dwp`/`.dwo` (v0.3.x), struct
 layouts/sizes, and pre/postconditions. Signature diffing does not
@@ -174,7 +182,7 @@ Contracts are deterministic — no timestamps, no absolute paths
 ```yaml
 schema_version: 2
 tool: kawim
-tool_version: 0.3.0
+tool_version: 0.3.1
 source:
   file: libz.so.1
   format: ELF

@@ -91,6 +91,15 @@ enum Command {
         /// clean error).
         #[arg(long, value_name = "FILE")]
         pdb: Option<PathBuf>,
+        /// Treat signatures that cannot be verified in the new
+        /// binary (stripped, missing debug info, unresolved types)
+        /// as breaking instead of suspicious.
+        #[arg(long)]
+        strict_signatures: bool,
+        /// Fail if the new binary's signature coverage is below
+        /// this percentage (0-100).
+        #[arg(long, value_name = "0-100", allow_hyphen_values = true)]
+        min_signature_coverage: Option<String>,
     },
 }
 
@@ -211,13 +220,30 @@ fn run() -> Result<u8> {
             format,
             debug_info,
             pdb,
+            strict_signatures,
+            min_signature_coverage,
         } => {
+            let min_signature_coverage = match min_signature_coverage {
+                None => None,
+                Some(value) => Some(value.parse::<u8>().ok().filter(|v| *v <= 100).ok_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "invalid --min-signature-coverage value '{value}': expected an integer percentage from 0 to 100"
+                        )
+                    },
+                )?),
+            };
             let options = kawim::ExtractOptions { debug_info, pdb };
+            let verify_options = kawim::VerifyOptions {
+                strict_signatures,
+                min_signature_coverage,
+            };
             let yaml = std::fs::read_to_string(&against)
                 .with_context(|| format!("cannot read contract '{}'", against.display()))?;
             let contract = kawim::parse_contract(&yaml)
                 .with_context(|| format!("invalid contract '{}'", against.display()))?;
-            let report = kawim::verify_with_options(&path, &contract, &options)?;
+            let report =
+                kawim::verify_with_all_options(&path, &contract, &options, &verify_options)?;
             let text = match format {
                 ReportFormat::Text => kawim::render_verify_text(&report),
                 ReportFormat::Markdown => kawim::render_verify_markdown(&report),
