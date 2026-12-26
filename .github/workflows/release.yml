@@ -128,8 +128,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/kawim-* dist/SHA256SUMS \
-            --title "kawim ${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md \
-            --verify-tag
+          # Idempotent: the tag may have been created by publishing a
+          # release in the GitHub UI, in which case the release already
+          # exists and we only attach the built assets to it.
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              dist/kawim-* dist/SHA256SUMS --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "kawim ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              dist/kawim-* dist/SHA256SUMS \
+              --title "kawim ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi
