@@ -1,6 +1,9 @@
 # Design: strict verify (`--strict-signatures`)
 
-Status: **implemented locally as v0.3.1; not yet published.**
+Status: **implemented and published as v0.3.1** (merged to `main` in PR #6,
+commit `86c61f0`, after Linux/Windows/macOS CI success; published to
+crates.io via Trusted Publishing; GitHub Release `v0.3.1` created, with
+platform archives built and attached by the Release workflow).
 Shipping follows the definition of done at the end of this
 document. One reconciliation during implementation: the additive
 JSON policy fields are omitted in default mode (present whenever a
