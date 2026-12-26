@@ -13,11 +13,11 @@ mod dwarf;
 mod signature;
 
 pub use contract::{
-    compare_contracts, contract_coverage, extract, extract_bytes, extract_with_options,
-    parse_contract, render_verify_markdown, render_verify_text, verify, verify_with_options,
-    write_contract_atomic, Change, Constant, Contract, ContractSource, ContractSymbol,
-    ExtractOptions, SignatureCoverage, Summary, VerifyReport, CONTRACT_SCHEMA_VERSION,
-    MIN_CONTRACT_SCHEMA_VERSION,
+    compare_contracts, compare_contracts_with_options, contract_coverage, extract, extract_bytes,
+    extract_with_options, parse_contract, render_verify_markdown, render_verify_text, verify,
+    verify_with_all_options, verify_with_options, write_contract_atomic, Change, Constant,
+    Contract, ContractSource, ContractSymbol, CoverageGate, ExtractOptions, SignatureCoverage,
+    Summary, VerifyOptions, VerifyReport, CONTRACT_SCHEMA_VERSION, MIN_CONTRACT_SCHEMA_VERSION,
 };
 pub use signature::{Coverage, DebugInfoSummary, Parameter, Signature};
 

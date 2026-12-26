@@ -451,6 +451,10 @@ pub struct Change {
     pub arch: Option<String>,
     /// Machine-readable change kind, e.g. "symbol_removed".
     pub change: String,
+    /// True only when strict mode raised this change from suspicious
+    /// to breaking. Omitted otherwise so default JSON is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_reclassified: bool,
     pub detail: String,
 }
 
@@ -461,6 +465,33 @@ pub struct Summary {
     pub suspicious: usize,
     pub compatible: usize,
     pub unchanged: usize,
+    /// Subset of `breaking` raised by strict mode. Omitted when zero
+    /// so default JSON is unchanged.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub strict_reclassified: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Verify-time policy options (strict verify, v0.3.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifyOptions {
+    pub strict_signatures: bool,
+    pub min_signature_coverage: Option<u8>,
+}
+
+/// Result of the `--min-signature-coverage` gate on the new binary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CoverageGate {
+    pub threshold: u8,
+    pub signatures: usize,
+    pub functions: usize,
+    /// Two-decimal percentage for humans; `null` when functions == 0.
+    /// The verdict itself uses exact integer arithmetic.
+    pub percent: Option<f64>,
+    pub passed: bool,
 }
 
 /// Signature coverage on both sides of a verify run.
@@ -472,7 +503,7 @@ pub struct SignatureCoverage {
 
 /// Result of verifying a binary against a contract. This is also the
 /// `--format json` schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VerifyReport {
     /// Basename of the verified binary.
     pub file: String,
@@ -481,13 +512,21 @@ pub struct VerifyReport {
     pub contract_file: String,
     pub contract_format: String,
     pub signature_coverage: SignatureCoverage,
+    /// Policy that produced this report. Omitted in default mode so
+    /// default JSON stays byte-identical to v0.3.0.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_signatures: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_signature_coverage: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_gate: Option<CoverageGate>,
     pub summary: Summary,
     pub changes: Vec<Change>,
 }
 
 impl VerifyReport {
     pub fn has_breaking(&self) -> bool {
-        self.summary.breaking > 0
+        self.summary.breaking > 0 || self.coverage_gate.map(|gate| !gate.passed).unwrap_or(false)
     }
 }
 
@@ -502,8 +541,29 @@ pub fn verify_with_options(
     contract: &Contract,
     options: &ExtractOptions,
 ) -> Result<VerifyReport> {
+    verify_with_all_options(path, contract, options, &VerifyOptions::default())
+}
+
+/// Verify with debug-info options and strict-verify policy options.
+pub fn verify_with_all_options(
+    path: &Path,
+    contract: &Contract,
+    options: &ExtractOptions,
+    verify_options: &VerifyOptions,
+) -> Result<VerifyReport> {
+    if verify_options.strict_signatures
+        && (contract.schema_version < 2 || !contract.symbols.iter().any(|s| s.signature.is_some()))
+    {
+        anyhow::bail!(
+            "--strict-signatures requires a contract with signatures, but this contract has none; re-extract it with a current kawim from a binary with debug info"
+        );
+    }
     let current = extract_with_options(path, None, options)?;
-    Ok(compare_contracts(contract, &current))
+    Ok(compare_contracts_with_options(
+        contract,
+        &current,
+        verify_options,
+    ))
 }
 
 type Identity = (String, Option<String>);
@@ -741,6 +801,16 @@ fn group_signature<'a>(syms: &[&'a ContractSymbol]) -> Option<&'a Signature> {
 /// Address-only changes are ignored: layout changes between innocent
 /// rebuilds are not behavior changes.
 pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
+    compare_contracts_with_options(old, new, &VerifyOptions::default())
+}
+
+/// Compare with strict-verify policy options. See
+/// docs/design-strict-verify.md for the settled semantics.
+pub fn compare_contracts_with_options(
+    old: &Contract,
+    new: &Contract,
+    options: &VerifyOptions,
+) -> VerifyReport {
     let old_groups = group_symbols(old);
     let new_groups = group_symbols(new);
     let mut changes: Vec<Change> = Vec::new();
@@ -750,12 +820,14 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                 identity: &Identity,
                 change: &str,
                 detail: String,
+                strict_reclassified: bool,
                 changes: &mut Vec<Change>| {
         changes.push(Change {
             severity: severity.to_string(),
             symbol: identity.0.clone(),
             arch: identity.1.clone(),
             change: change.to_string(),
+            strict_reclassified,
             detail,
         });
     };
@@ -773,6 +845,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                         "symbol removed (was {})",
                         kinds.into_iter().collect::<Vec<_>>().join("/")
                     ),
+                    false,
                     &mut changes,
                 );
             }
@@ -786,6 +859,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                         "symbol added ({})",
                         kinds.into_iter().collect::<Vec<_>>().join("/")
                     ),
+                    false,
                     &mut changes,
                 );
             }
@@ -804,6 +878,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                             old_kinds.into_iter().collect::<Vec<_>>().join("/"),
                             new_kinds.into_iter().collect::<Vec<_>>().join("/")
                         ),
+                        false,
                         &mut changes,
                     );
                 }
@@ -822,6 +897,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                             old_bindings.into_iter().collect::<Vec<_>>().join("/"),
                             new_bindings.into_iter().collect::<Vec<_>>().join("/")
                         ),
+                        false,
                         &mut changes,
                     );
                 }
@@ -858,6 +934,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                                 "symbol versioning introduced: default {}",
                                 format_versions(&new_defaults)
                             ),
+                            false,
                             &mut changes,
                         );
                     } else {
@@ -870,6 +947,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                                 format_versions(&old_defaults),
                                 format_versions(&new_defaults)
                             ),
+                            false,
                             &mut changes,
                         );
                     }
@@ -883,6 +961,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                             format_versions(&old_versions),
                             format_versions(&new_versions)
                         ),
+                        false,
                         &mut changes,
                     );
                 }
@@ -908,6 +987,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                             fmt(&old_sizes),
                             fmt(&new_sizes)
                         ),
+                        false,
                         &mut changes,
                     );
                 }
@@ -938,6 +1018,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                                 format!("; constants added: {}", format_constants(&added))
                             }
                         ),
+                        false,
                         &mut changes,
                     );
                 } else if !added.is_empty() {
@@ -946,6 +1027,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                         identity,
                         "constants_added",
                         format!("constants added: {}", format_constants(&added)),
+                        false,
                         &mut changes,
                     );
                 }
@@ -956,18 +1038,45 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                     match (group_signature(old_syms), group_signature(new_syms)) {
                         (Some(old_sig), Some(new_sig)) => {
                             for (severity, change, detail) in compare_signatures(old_sig, new_sig) {
-                                push(severity, identity, change, detail, &mut changes);
+                                let reclassify =
+                                    options.strict_signatures && change == "signature_unverifiable";
+                                let detail = if reclassify {
+                                    detail.replacen(
+                                        "signature unverifiable:",
+                                        "signature unverifiable in strict mode:",
+                                        1,
+                                    )
+                                } else {
+                                    detail
+                                };
+                                push(
+                                    if reclassify { "breaking" } else { severity },
+                                    identity,
+                                    change,
+                                    detail,
+                                    reclassify,
+                                    &mut changes,
+                                );
                             }
                         }
                         (Some(old_sig), None) => {
+                            let strict = options.strict_signatures;
                             push(
-                                "suspicious",
+                                if strict { "breaking" } else { "suspicious" },
                                 identity,
                                 "signature_unverifiable",
-                                format!(
-                                    "signature unverifiable (no debug info for new binary): was {}",
-                                    old_sig.display()
-                                ),
+                                if strict {
+                                    format!(
+                                        "signature unverifiable in strict mode (no debug info for new binary): was {}",
+                                        old_sig.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "signature unverifiable (no debug info for new binary): was {}",
+                                        old_sig.display()
+                                    )
+                                },
+                                strict,
                                 &mut changes,
                             );
                         }
@@ -977,6 +1086,7 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
                                 identity,
                                 "signature_available",
                                 format!("signature now available: {}", new_sig.display()),
+                                false,
                                 &mut changes,
                             );
                         }
@@ -1016,7 +1126,31 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
             .filter(|c| c.severity == "compatible")
             .count(),
         unchanged,
+        strict_reclassified: changes.iter().filter(|c| c.strict_reclassified).count(),
     };
+
+    let current_coverage = contract_coverage(new);
+    let coverage_gate = options.min_signature_coverage.map(|threshold| {
+        let signatures = current_coverage.signatures;
+        let functions = current_coverage.functions;
+        // Exact integer verdict; percent is display-only.
+        let passed = functions == 0
+            || (signatures as u128) * 100 >= (threshold as u128) * (functions as u128);
+        let percent = if functions == 0 {
+            None
+        } else {
+            let basis_points =
+                ((signatures as u128) * 10_000 + (functions as u128) / 2) / (functions as u128);
+            Some(basis_points as f64 / 100.0)
+        };
+        CoverageGate {
+            threshold,
+            signatures,
+            functions,
+            percent,
+            passed,
+        }
+    });
 
     VerifyReport {
         file: new.source.file.clone(),
@@ -1025,10 +1159,74 @@ pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
         contract_format: old.source.format.clone(),
         signature_coverage: SignatureCoverage {
             contract: contract_coverage(old),
-            current: contract_coverage(new),
+            current: current_coverage,
         },
+        strict_signatures: options.strict_signatures,
+        min_signature_coverage: options.min_signature_coverage,
+        coverage_gate,
         summary,
         changes,
+    }
+}
+
+fn policy_lines(report: &VerifyReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.strict_signatures {
+        lines.push("Strict signatures: on".to_string());
+    }
+    if let Some(gate) = &report.coverage_gate {
+        let actual = match gate.percent {
+            Some(percent) => format!("{}/{} = {percent:.2}%", gate.signatures, gate.functions),
+            None => format!("{}/{}", gate.signatures, gate.functions),
+        };
+        lines.push(format!(
+            "Minimum signature coverage: {}% (actual {actual}) — {}",
+            gate.threshold,
+            if gate.passed { "PASSED" } else { "FAILED" }
+        ));
+    }
+    lines
+}
+
+fn result_line(report: &VerifyReport) -> String {
+    if !report.has_breaking() {
+        return "Result: OK (no breaking changes)".to_string();
+    }
+    let proven = report.summary.breaking - report.summary.strict_reclassified;
+    let strict = report.summary.strict_reclassified;
+    let gate_failed = report
+        .coverage_gate
+        .map(|gate| !gate.passed)
+        .unwrap_or(false);
+    if proven > 0 && strict == 0 && !gate_failed {
+        return "Result: BREAKING CHANGES FOUND".to_string();
+    }
+    let mut reasons = Vec::new();
+    if proven > 0 {
+        reasons.push("breaking changes found".to_string());
+    }
+    if strict > 0 {
+        reasons.push(format!("strict mode: {strict} signature(s) unverifiable"));
+    }
+    if gate_failed {
+        let gate = report.coverage_gate.unwrap();
+        let percent = gate.percent.unwrap_or(0.0);
+        reasons.push(format!(
+            "signature coverage {percent:.2}% below minimum {}%",
+            gate.threshold
+        ));
+    }
+    format!("Result: FAILED ({})", reasons.join("; "))
+}
+
+fn summary_suffix(report: &VerifyReport) -> String {
+    if report.summary.strict_reclassified > 0 {
+        format!(
+            " (including {} unverifiable under strict mode)",
+            report.summary.strict_reclassified
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -1053,6 +1251,10 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
         report.signature_coverage.current.signatures,
         report.signature_coverage.current.functions
     ));
+    for line in policy_lines(report) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     for (severity, title) in [
         ("breaking", "BREAKING"),
         ("suspicious", "SUSPICIOUS"),
@@ -1073,17 +1275,15 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
         }
     }
     out.push_str(&format!(
-        "\nSummary: {} breaking, {} suspicious, {} compatible, {} unchanged\n",
+        "\nSummary: {} breaking, {} suspicious, {} compatible, {} unchanged{}\n",
         report.summary.breaking,
         report.summary.suspicious,
         report.summary.compatible,
-        report.summary.unchanged
+        report.summary.unchanged,
+        summary_suffix(report)
     ));
-    if report.has_breaking() {
-        out.push_str("Result: BREAKING CHANGES FOUND\n");
-    } else {
-        out.push_str("Result: OK (no breaking changes)\n");
-    }
+    out.push_str(&result_line(report));
+    out.push('\n');
     out
 }
 
@@ -1104,17 +1304,29 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
         report.signature_coverage.current.signatures,
         report.signature_coverage.current.functions
     ));
+    for line in policy_lines(report) {
+        out.push_str(&line);
+        out.push_str(".\n\n");
+    }
+    let verdict = if !report.strict_signatures && report.coverage_gate.is_none() {
+        if report.has_breaking() {
+            "❌ breaking changes found".to_string()
+        } else {
+            "✅ no breaking changes".to_string()
+        }
+    } else if report.has_breaking() {
+        format!("❌ {}", result_line(report).trim_start_matches("Result: "))
+    } else {
+        "✅ no breaking changes".to_string()
+    };
     out.push_str(&format!(
-        "**{} breaking, {} suspicious, {} compatible, {} unchanged** — {}\n",
+        "**{} breaking, {} suspicious, {} compatible, {} unchanged{}** — {}\n",
         report.summary.breaking,
         report.summary.suspicious,
         report.summary.compatible,
         report.summary.unchanged,
-        if report.has_breaking() {
-            "❌ breaking changes found"
-        } else {
-            "✅ no breaking changes"
-        }
+        summary_suffix(report),
+        verdict
     ));
     for (severity, title) in [
         ("breaking", "Breaking"),
@@ -1519,6 +1731,179 @@ symbols:
 ";
         let err = parse_contract(yaml).unwrap_err();
         assert!(err.to_string().contains("conflicting signatures"), "{err}");
+    }
+
+    fn strict() -> VerifyOptions {
+        VerifyOptions {
+            strict_signatures: true,
+            min_signature_coverage: None,
+        }
+    }
+
+    #[test]
+    fn strict_reclassifies_unverifiable_only() {
+        // Absent signature in new binary.
+        let with = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let without = contract(vec![csym("f")]);
+        let report = compare_contracts_with_options(&with, &without, &strict());
+        assert_eq!(
+            severities(&report),
+            vec![("breaking", "signature_unverifiable")]
+        );
+        assert!(report.changes[0].strict_reclassified);
+        assert_eq!(report.summary.strict_reclassified, 1);
+        assert!(report.has_breaking());
+        assert!(report.changes[0]
+            .detail
+            .contains("signature unverifiable in strict mode"));
+
+        // Unresolved differing type.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "size_t", "size_t", false)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("n", "unsigned long", "size_t", true)]),
+        )]);
+        let report = compare_contracts_with_options(&old, &new, &strict());
+        assert_eq!(
+            severities(&report),
+            vec![("breaking", "signature_unverifiable")]
+        );
+        // Identical unresolved text: no change even in strict.
+        let report = compare_contracts_with_options(&old, &old.clone(), &strict());
+        assert!(report.changes.is_empty());
+
+        // Class recorded on one side only.
+        let mut classed = sig("int", &[]);
+        classed.class = Some("demo::Widget".to_string());
+        let old = contract(vec![csym_sig("f", classed)]);
+        let new = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let report = compare_contracts(&old, &new);
+        assert_eq!(
+            severities(&report),
+            vec![("suspicious", "signature_unverifiable")]
+        );
+        let report = compare_contracts_with_options(&old, &new, &strict());
+        assert_eq!(
+            severities(&report),
+            vec![("breaking", "signature_unverifiable")]
+        );
+
+        // Proven breaking keeps kind and carries no marker.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("a", "int", "int", true)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("a", "long", "long", true)]),
+        )]);
+        let report = compare_contracts_with_options(&old, &new, &strict());
+        assert_eq!(severities(&report), vec![("breaking", "signature_changed")]);
+        assert!(!report.changes[0].strict_reclassified);
+        assert_eq!(report.summary.strict_reclassified, 0);
+
+        // Non-signature suspicious stays suspicious in strict.
+        let mut smaller = csym("f");
+        smaller.size = 32;
+        let report = compare_contracts_with_options(
+            &contract(vec![csym("f")]),
+            &contract(vec![smaller]),
+            &strict(),
+        );
+        assert_eq!(severities(&report), vec![("suspicious", "size_changed")]);
+        assert!(!report.has_breaking());
+    }
+
+    #[test]
+    fn coverage_gate_exact_boundaries() {
+        let make = |signed: usize, total: usize| {
+            contract(
+                (0..total)
+                    .map(|i| {
+                        if i < signed {
+                            csym_sig(&format!("f{i}"), sig("int", &[]))
+                        } else {
+                            csym(&format!("f{i}"))
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let gate = |signed: usize, total: usize, threshold: u8| {
+            let options = VerifyOptions {
+                strict_signatures: false,
+                min_signature_coverage: Some(threshold),
+            };
+            compare_contracts_with_options(&make(total, total), &make(signed, total), &options)
+        };
+        // 19/20 at 95 passes exactly; 18/20 fails.
+        assert!(gate(19, 20, 95).coverage_gate.unwrap().passed);
+        let failed = gate(18, 20, 95);
+        assert!(!failed.coverage_gate.unwrap().passed);
+        assert!(failed.has_breaking());
+        // Gate failure does not invent change entries beyond the
+        // signature_available/unverifiable diffs already present.
+        assert_eq!(
+            failed.summary.breaking + failed.summary.suspicious + failed.summary.compatible,
+            failed.changes.len()
+        );
+        // Threshold 0 always passes; 100 needs full coverage.
+        assert!(gate(0, 20, 0).coverage_gate.unwrap().passed);
+        assert!(gate(20, 20, 100).coverage_gate.unwrap().passed);
+        assert!(!gate(19, 20, 100).coverage_gate.unwrap().passed);
+        // Zero functions passes vacuously with percent null.
+        let empty = gate(0, 0, 100);
+        let gate_result = empty.coverage_gate.unwrap();
+        assert!(gate_result.passed);
+        assert_eq!(gate_result.percent, None);
+        assert!(!empty.has_breaking());
+        // Percent display rounds to two decimals.
+        assert_eq!(gate(19, 20, 95).coverage_gate.unwrap().percent, Some(95.0));
+    }
+
+    #[test]
+    fn default_json_has_no_strict_fields_strict_json_is_additive() {
+        let with = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let without = contract(vec![csym("f")]);
+        let default = compare_contracts(&with, &without);
+        let json = serde_json::to_value(&default).unwrap();
+        assert!(json.get("strict_signatures").is_none());
+        assert!(json.get("min_signature_coverage").is_none());
+        assert!(json.get("coverage_gate").is_none());
+        assert!(json["summary"].get("strict_reclassified").is_none());
+        assert!(json["changes"][0].get("strict_reclassified").is_none());
+        // Default text is the v0.3.0 shape: no policy line.
+        let text = render_verify_text(&default);
+        assert!(!text.contains("Strict signatures"), "{text}");
+        assert!(text.contains("Result: OK (no breaking changes)"), "{text}");
+
+        let options = VerifyOptions {
+            strict_signatures: true,
+            min_signature_coverage: Some(50),
+        };
+        let report = compare_contracts_with_options(&with, &without, &options);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["strict_signatures"], true);
+        assert_eq!(json["min_signature_coverage"], 50);
+        assert_eq!(json["coverage_gate"]["passed"], false);
+        assert_eq!(json["summary"]["strict_reclassified"], 1);
+        assert_eq!(json["changes"][0]["strict_reclassified"], true);
+        let text = render_verify_text(&report);
+        assert!(text.contains("Strict signatures: on"), "{text}");
+        assert!(text.contains("FAILED"), "{text}");
+        assert!(
+            text.contains("including 1 unverifiable under strict mode"),
+            "{text}"
+        );
+        let markdown = render_verify_markdown(&report);
+        assert!(markdown.contains("Strict signatures: on"), "{markdown}");
+        assert!(
+            markdown.contains("strict mode: 1 signature(s) unverifiable"),
+            "{markdown}"
+        );
     }
 
     #[test]
