@@ -3,6 +3,25 @@
 All notable changes to kawim are documented here. This project is an
 initial MVP, not the final product.
 
+## 0.3.1
+
+- Strict verify (opt-in): `kawim verify --strict-signatures`
+  reclassifies unverifiable signatures (stripped new binary, missing
+  debug info, unresolved differing types, class recorded on one
+  side) from suspicious to breaking with exit code 2, marked
+  `strict_reclassified` in JSON and worded "unverifiable in strict
+  mode" in text/Markdown — never claimed as a proven change.
+  Default classification and reports are unchanged from v0.3.0.
+- `--min-signature-coverage <0-100>` gates the new binary's
+  signature coverage with exact integer arithmetic; a failed gate
+  is a report-level failure with exit code 2.
+- `--strict-signatures` against a schema v1 or zero-signature
+  contract is an explicit error (exit 1) asking for re-extraction;
+  the coverage threshold alone works with any contract.
+- Identical unresolved type text remains "no change" even in
+  strict mode (documented blind spot, avoids false positives on
+  opaque types in real libraries).
+
 ## 0.3.0
 
 - DWARF function signatures: `kawim extract` now writes contract
