@@ -97,10 +97,15 @@ goblin; CI runs on Linux, Windows, and macOS.
 - Only if Phases 1–4 have users asking for it. Not required for the
   tool to be useful, and not part of the current release.
 
-### Phase 6 — Distribution (planned)
-GitHub Releases with per-platform binaries + SHA256, Homebrew tap,
-winget/Scoop, crates.io if a library API stabilizes. No paid code signing
-initially; open source + checksums are the trust story.
+### Phase 6 — Distribution (release automation ready; first publish pending)
+GitHub Releases with per-platform binaries + SHA256: the release
+workflow (`.github/workflows/release.yml`) is ready locally — pushing
+a `v*` tag builds and tests on Linux x86_64, Windows x86_64, and
+macOS arm64 + Intel, then publishes archives and `SHA256SUMS` with
+notes from CHANGELOG. The first tag/release and the crates.io publish
+have **not** happened yet; they wait for user review. Homebrew tap and
+winget/Scoop remain planned. No paid code signing initially; open
+source + checksums are the trust story.
 
 ### Phase 7 — Funding (parallel, after MVP)
 NLnet/NGI Zero grant application (open tooling for supply-chain binary

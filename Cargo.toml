@@ -5,6 +5,10 @@ edition = "2021"
 description = "Behavioral contract diffing for closed-source binaries"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/taqiyeddin-dev/kawim"
+readme = "README.md"
+keywords = ["binary", "abi", "dwarf", "diff", "symbols"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/**"]
 
 [dependencies]
 anyhow = "1"

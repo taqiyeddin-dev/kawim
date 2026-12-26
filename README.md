@@ -9,6 +9,48 @@ A checksum tells you a vendor's library *changed*. kawim aims to tell you
 or disappeared, which constants moved, and eventually which changes are
 compatible, suspicious, or breaking — without needing the source code.
 
+## Installation
+
+### Pre-built binaries
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/taqiyeddin-dev/kawim/releases),
+verify it against the release's `SHA256SUMS` file, extract it, and put
+the `kawim` binary on your `PATH`. Release archives are built by
+GitHub Actions for Linux (x86_64), Windows (x86_64), and macOS
+(Apple Silicon and Intel).
+
+### Cargo
+
+```sh
+cargo install kawim
+```
+
+### From source
+
+```sh
+git clone https://github.com/taqiyeddin-dev/kawim
+cd kawim
+cargo build --release
+./target/release/kawim --help
+```
+
+## Quick Start
+
+```sh
+# 1. See what a library exports (add --signatures for DWARF signatures)
+kawim inspect libfoo.so --signatures
+
+# 2. Snapshot its behavioral contract before an update
+kawim extract libfoo.so --output foo.contract.yaml
+
+# 3. Verify the vendor's new version against that contract.
+#    Exit code 0 = no breaking changes, 2 = breaking, 1 = error.
+kawim verify libfoo_v2.so --against foo.contract.yaml
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
 ## What kawim is not
 
 - Not an antivirus: it does not look for malicious code.
@@ -53,15 +95,6 @@ a change confined to those will not be reported as breaking.
 Constants are only extracted on x86/x86-64; other architectures
 record an empty list (signatures work on any architecture with
 DWARF). kawim will not pretend otherwise.
-
-## Build
-
-Requires a stable [Rust](https://rustup.rs) toolchain.
-
-```sh
-cargo build --release
-./target/release/kawim --help
-```
 
 ## Usage
 

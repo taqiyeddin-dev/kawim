@@ -28,6 +28,9 @@ initial MVP, not the final product.
 - `kawim inspect --signatures [--debug-info <path>]`: list exported
   symbols with DWARF signatures and coverage. Default inspect
   output and JSON schema are unchanged.
+- Release automation: pushing a `v*` tag builds and tests on Linux
+  x86_64, Windows x86_64, and macOS arm64 + Intel, then publishes
+  per-platform archives plus `SHA256SUMS` to GitHub Releases.
 - Contract files are written atomically. `--pdb` is a clean error
   in v0.3 (PDB extraction planned for v0.4); split DWARF
   (`.dwp`/`.dwo`) is a clean error (planned for v0.3.x).
