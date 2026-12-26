@@ -586,3 +586,145 @@ fn arm64_dwarf_signatures() {
         .iter()
         .all(|s| s.constants.is_empty() && s.arch.as_deref() == Some("arm64")));
 }
+
+#[test]
+fn strict_verify_cli_exit_codes_and_formats() {
+    let dir = std::env::temp_dir().join(format!("kawim-strict-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let contract_path = dir.join("c.contract.yaml");
+    let exe = env!("CARGO_BIN_EXE_kawim");
+    let out = Command::new(exe)
+        .arg("extract")
+        .arg(fixture("c_gcc_o2.so"))
+        .arg("--output")
+        .arg(&contract_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let verify = |extra: &[&str]| {
+        Command::new(exe)
+            .arg("verify")
+            .arg(fixture("c_stripped.so"))
+            .arg("--against")
+            .arg(&contract_path)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // Default: suspicious, exit 0.
+    let out = verify(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    // Strict: breaking, exit 2, in text/markdown/json.
+    let out = verify(&["--strict-signatures"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Strict signatures: on"), "{stdout}");
+    assert!(
+        stdout.contains("signature unverifiable in strict mode"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Result: FAILED (strict mode: 10 signature(s) unverifiable)"),
+        "{stdout}"
+    );
+    let out = verify(&["--strict-signatures", "--format", "markdown"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Strict signatures: on"));
+    let out = verify(&["--strict-signatures", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["strict_signatures"], true);
+    assert_eq!(value["summary"]["breaking"], 10);
+    assert_eq!(value["summary"]["strict_reclassified"], 10);
+    assert_eq!(value["changes"][0]["strict_reclassified"], true);
+
+    // Strict with debug info supplied passes.
+    let out = Command::new(exe)
+        .arg("verify")
+        .arg(fixture("c_stripped.so"))
+        .arg("--against")
+        .arg(&contract_path)
+        .arg("--strict-signatures")
+        .arg("--debug-info")
+        .arg(fixture("c_gcc_o2.so"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Coverage gate: stripped is 0/10, fails at 1, passes at 0.
+    let out = verify(&["--min-signature-coverage", "1"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = verify(&["--min-signature-coverage", "0"]);
+    assert_eq!(out.status.code(), Some(0));
+    // Invalid coverage values are exit 1.
+    for bad in ["-1", "101", "95.5", "abc"] {
+        let out = verify(&["--min-signature-coverage", bad]);
+        assert_eq!(out.status.code(), Some(1), "value {bad}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--min-signature-coverage"),
+            "value {bad}"
+        );
+    }
+
+    // Schema v1 + strict: exit 1; v1 + coverage only: runs.
+    let v1_path = dir.join("v1.yaml");
+    std::fs::write(
+        &v1_path,
+        "schema_version: 1\ntool: kawim\ntool_version: 0.2.0\nsource: {file: libfixture.so, format: ELF}\nsymbols:\n- name: process\n  kind: function\n  binding: global\n  default_version: true\n  arch: x86_64\n  size: 17\n  constants: []\n",
+    )
+    .unwrap();
+    let out = Command::new(exe)
+        .arg("verify")
+        .arg(fixture("c_gcc_o2.so"))
+        .arg("--against")
+        .arg(&v1_path)
+        .arg("--strict-signatures")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("re-extract"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(exe)
+        .arg("verify")
+        .arg(fixture("c_gcc_o2.so"))
+        .arg("--against")
+        .arg(&v1_path)
+        .arg("--min-signature-coverage")
+        .arg("100")
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(1));
+
+    // Schema v2 with zero signatures + strict: exit 1.
+    let stripped_contract = dir.join("stripped.contract.yaml");
+    let out = Command::new(exe)
+        .arg("extract")
+        .arg(fixture("c_stripped.so"))
+        .arg("--output")
+        .arg(&stripped_contract)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let out = Command::new(exe)
+        .arg("verify")
+        .arg(fixture("c_stripped.so"))
+        .arg("--against")
+        .arg(&stripped_contract)
+        .arg("--strict-signatures")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
