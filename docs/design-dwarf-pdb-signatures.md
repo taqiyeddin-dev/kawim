@@ -2,7 +2,7 @@
 
 Status: **v0.3.0 (DWARF) implemented and published** (merged to `main`
 in PR #2 after Linux/Windows/macOS CI success; GitHub Release `v0.3.0`
-and crates.io publication followed); **v0.4.0 (PDB) implemented locally; not yet published** (see
+and crates.io publication followed); **v0.4.0 (PDB) implemented and published** (see
 [design-pdb-signatures.md](design-pdb-signatures.md), which
 supersedes the PDB sketch below). The
 spike amendments below are folded into the relevant sections.
