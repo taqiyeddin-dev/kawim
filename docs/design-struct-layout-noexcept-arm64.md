@@ -1,6 +1,6 @@
 # Design: struct layout, noexcept, and ARM64 constants
 
-Status: **layout+noexcept implemented locally as v0.5.0 (schema v3), not yet published; ARM64 constants designed only, not implemented.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null` (MSVC shapes unverified until Windows CI).
+Status: **layout+noexcept implemented and published as v0.5.0 (schema v3); ARM64 constants designed only, not implemented.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null`.
 Gate order
 as before: design → spike → implementation → publish only on explicit
 approval, merge only after Linux, Windows, and macOS CI each actually
