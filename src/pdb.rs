@@ -22,6 +22,7 @@
 //!   exports, never panics and never partial contracts. Work is
 //!   bounded by explicit caps mirroring `dwarf.rs`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use pdb::{FallibleIterator, PrimitiveKind, SymbolData, TypeData, TypeIndex};
 
+use crate::dwarf::merge_aggregate;
 use crate::dwarf::ExportRef;
-use crate::signature::{collapse_whitespace, Parameter, Quals, Signature, TypeExpr};
+use crate::signature::{
+    collapse_whitespace, Aggregate, AggregateBase, AggregateMember, Parameter, Quals, Signature,
+    SignatureMap, TypeExpr,
+};
 
 const MAX_MODULES: usize = 100_000;
 const MAX_PROCEDURES: usize = 2_000_000;
@@ -47,7 +52,8 @@ const DEBUG_TYPE_CODEVIEW: u32 = 2;
 
 /// Signatures keyed by `(name, arch)` symbol-group identity.
 pub struct PdbOutcome {
-    pub signatures: BTreeMap<(String, Option<String>), Signature>,
+    pub signatures: SignatureMap,
+    pub aggregates: Vec<Aggregate>,
     /// "external-file" (explicit `--pdb`) or "sibling" (discovered).
     pub origin: String,
 }
@@ -153,9 +159,10 @@ pub fn collect_signatures(
         }
     };
 
-    let signatures = load_and_match(&path, &binary_name, rsds, exports)?;
+    let (signatures, aggregates) = load_and_match(&path, &binary_name, rsds, exports)?;
     Ok(Some(PdbOutcome {
         signatures,
+        aggregates,
         origin: origin.to_string(),
     }))
 }
@@ -354,7 +361,7 @@ fn load_and_match(
     binary_name: &str,
     rsds: ([u8; 16], u32),
     exports: &[ExportRef],
-) -> Result<BTreeMap<(String, Option<String>), Signature>> {
+) -> Result<(SignatureMap, Vec<Aggregate>)> {
     let metadata = std::fs::metadata(pdb_path)
         .with_context(|| format!("cannot read PDB '{}'", pdb_path.display()))?;
     if metadata.len() > MAX_DEBUG_BYTES {
@@ -404,7 +411,7 @@ fn parse_and_match(
     bytes: &[u8],
     rsds: ([u8; 16], u32),
     exports: &[ExportRef],
-) -> Result<BTreeMap<(String, Option<String>), Signature>> {
+) -> Result<(SignatureMap, Vec<Aggregate>)> {
     let (rsds_guid, rsds_age) = rsds;
     let mut pdb =
         pdb::PDB::open(Cursor::new(bytes)).map_err(|e| anyhow!("not a valid PDB file: {e}"))?;
@@ -453,10 +460,14 @@ fn parse_and_match(
         .type_information()
         .map_err(|e| anyhow!("cannot read PDB type information stream: {e}"))?;
     let mut finder = types.finder();
+    // Aggregate definitions by canonical name, to resolve forward
+    // references (PDB class hierarchies are often forward-ref only
+    // at the use site; spike finding).
+    let mut definitions: HashMap<String, Vec<TypeIndex>> = HashMap::new();
     {
         let mut iter = types.iter();
         let mut count = 0usize;
-        while let Some(_item) = iter
+        while let Some(item) = iter
             .next()
             .map_err(|e| anyhow!("cannot parse PDB type stream: {e}"))?
         {
@@ -468,9 +479,38 @@ fn parse_and_match(
                     MAX_PROCEDURES * 4
                 ));
             }
+            if let Ok(data) = item.parse() {
+                let (keyword, name, forward) = match &data {
+                    TypeData::Class(class) => (
+                        match class.kind {
+                            pdb::ClassKind::Class => "class",
+                            pdb::ClassKind::Struct => "struct",
+                            pdb::ClassKind::Interface => "class",
+                        },
+                        class.name.to_string(),
+                        class.properties.forward_reference(),
+                    ),
+                    TypeData::Union(union) => (
+                        "union",
+                        union.name.to_string(),
+                        union.properties.forward_reference(),
+                    ),
+                    _ => continue,
+                };
+                if !forward {
+                    definitions
+                        .entry(aggregate_name(keyword, &name, 0))
+                        .or_default()
+                        .push(item.index());
+                }
+            }
         }
     }
-    let ctx = TypeCtx { finder };
+    let ctx = TypeCtx {
+        finder,
+        definitions,
+        collect: RefCell::new(Vec::new()),
+    };
 
     // Procedure symbols from per-module streams, with parameter
     // names from the S_LOCAL param records that follow each one.
@@ -584,7 +624,7 @@ fn match_exports(
     procedures: &[Procedure],
     publics: &[(String, Option<u32>)],
     exports: &[ExportRef],
-) -> BTreeMap<(String, Option<String>), Signature> {
+) -> (SignatureMap, Vec<Aggregate>) {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_rva: HashMap<u32, Vec<usize>> = HashMap::new();
     for (index, proc) in procedures.iter().enumerate() {
@@ -598,7 +638,8 @@ fn match_exports(
         public_by_name.entry(name.as_str()).or_default().push(*rva);
     }
 
-    let mut signatures: BTreeMap<(String, Option<String>), Signature> = BTreeMap::new();
+    let mut signatures: SignatureMap = BTreeMap::new();
+    let mut reachable: Vec<(String, TypeIndex, bool)> = Vec::new();
     let mut conflicted: HashSet<(String, Option<String>)> = HashSet::new();
     for export in exports {
         if !export.is_function_like() || export.forwarded {
@@ -608,9 +649,11 @@ fn match_exports(
         let Some((index, matched_by)) = chosen else {
             continue;
         };
+        ctx.collect.borrow_mut().clear();
         let Some(signature) = build_signature(ctx, &procedures[index], matched_by) else {
             continue;
         };
+        reachable.extend(ctx.collect.borrow_mut().drain(..));
         let key = (export.name.clone(), export.arch.clone());
         match signatures.get(&key) {
             None => {
@@ -627,7 +670,8 @@ fn match_exports(
     for key in conflicted {
         signatures.remove(&key);
     }
-    signatures
+    let aggregates = ctx.extract_aggregates(reachable);
+    (signatures, aggregates)
 }
 
 fn choose_procedure(
@@ -683,6 +727,8 @@ fn choose_procedure(
 
 struct TypeCtx<'t> {
     finder: pdb::TypeFinder<'t>,
+    definitions: HashMap<String, Vec<TypeIndex>>,
+    collect: RefCell<Vec<(String, TypeIndex, bool)>>,
 }
 
 impl TypeCtx<'_> {
@@ -717,33 +763,44 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
     if proc.type_index.0 == 0 {
         return None;
     }
-    let (return_index, argument_list, parameter_count, cc_byte, class, has_this) = match ctx
-        .parse(proc.type_index)?
-    {
-        TypeData::Procedure(procedure) => (
-            procedure.return_type,
-            procedure.argument_list,
-            procedure.parameter_count,
-            procedure.attributes.calling_convention(),
-            None,
-            false,
-        ),
-        TypeData::MemberFunction(member) => {
-            let class = match ctx.parse(member.class_type) {
-                Some(TypeData::Class(class)) => Some(collapse_whitespace(&class.name.to_string())),
-                _ => None,
-            };
-            (
-                Some(member.return_type),
-                member.argument_list,
-                member.parameter_count,
-                member.attributes.calling_convention(),
-                class,
-                member.this_pointer_type.is_some(),
-            )
-        }
-        _ => return None,
-    };
+    let (return_index, argument_list, parameter_count, cc_byte, class, has_this) =
+        match ctx.parse(proc.type_index)? {
+            TypeData::Procedure(procedure) => (
+                procedure.return_type,
+                procedure.argument_list,
+                procedure.parameter_count,
+                procedure.attributes.calling_convention(),
+                None,
+                false,
+            ),
+            TypeData::MemberFunction(member) => {
+                let class = match ctx.parse(member.class_type) {
+                    Some(TypeData::Class(class)) => {
+                        let keyword = match class.kind {
+                            pdb::ClassKind::Class => "class",
+                            pdb::ClassKind::Struct => "struct",
+                            pdb::ClassKind::Interface => "class",
+                        };
+                        ctx.collect.borrow_mut().push((
+                            aggregate_name(keyword, &class.name.to_string(), class.size),
+                            member.class_type,
+                            false,
+                        ));
+                        Some(collapse_whitespace(&class.name.to_string()))
+                    }
+                    _ => None,
+                };
+                (
+                    Some(member.return_type),
+                    member.argument_list,
+                    member.parameter_count,
+                    member.attributes.calling_convention(),
+                    class,
+                    member.this_pointer_type.is_some(),
+                )
+            }
+            _ => return None,
+        };
 
     let arguments = match ctx.parse(argument_list) {
         Some(TypeData::ArgumentList(list)) => list.arguments,
@@ -784,7 +841,7 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
         if lone_void {
             continue;
         }
-        let (expr, resolved) = translate(ctx, argument, 0, &mut Vec::new());
+        let (expr, resolved) = translate(ctx, argument, 0, &mut Vec::new(), true);
         // Array parameters decay to pointers, matching C semantics
         // and the DWARF side.
         let expr = match expr {
@@ -816,7 +873,7 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
 
     let (return_type, return_resolved) = match return_index {
         Some(index) if !ctx.is_no_type(index) => {
-            let (expr, resolved) = translate(ctx, index, 0, &mut Vec::new());
+            let (expr, resolved) = translate(ctx, index, 0, &mut Vec::new(), true);
             (expr.render(), resolved)
         }
         _ => {
@@ -839,6 +896,9 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
         parameters,
         variadic,
         calling_convention: Some(calling_convention_name(cc_byte)),
+        // PDB does not record noexcept (clang-cl verified; MSVC
+        // unverified): null, never guessed.
+        noexcept: None,
     })
 }
 
@@ -928,6 +988,7 @@ fn translate(
     index: TypeIndex,
     depth: usize,
     path: &mut Vec<u32>,
+    by_value: bool,
 ) -> (TypeExpr, bool) {
     let unknown = || (TypeExpr::Named("unknown".to_string()), false);
     if depth > MAX_TYPE_DEPTH || path.contains(&index.0) {
@@ -937,7 +998,7 @@ fn translate(
         return unknown();
     };
     path.push(index.0);
-    let result = translate_data(ctx, data, depth, path);
+    let result = translate_data(ctx, data, index, depth, path, by_value);
     path.pop();
     result
 }
@@ -945,8 +1006,10 @@ fn translate(
 fn translate_data(
     ctx: &TypeCtx<'_>,
     data: TypeData<'_>,
+    index: TypeIndex,
     depth: usize,
     path: &mut Vec<u32>,
+    by_value: bool,
 ) -> (TypeExpr, bool) {
     let unknown = || (TypeExpr::Named("unknown".to_string()), false);
     match data {
@@ -962,7 +1025,8 @@ fn translate_data(
             }
         }
         TypeData::Modifier(modifier) => {
-            let (inner, resolved) = translate(ctx, modifier.underlying_type, depth + 1, path);
+            let (inner, resolved) =
+                translate(ctx, modifier.underlying_type, depth + 1, path, by_value);
             let quals = Quals {
                 is_const: modifier.constant,
                 is_volatile: modifier.volatile,
@@ -995,17 +1059,17 @@ fn translate_data(
             match mode {
                 pdb::PointerMode::Pointer => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, false);
                     (TypeExpr::Pointer(Box::new(inner), quals), resolved)
                 }
                 pdb::PointerMode::LValueReference => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, true);
                     (TypeExpr::Reference(Box::new(inner)), resolved)
                 }
                 pdb::PointerMode::RValueReference => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, true);
                     (TypeExpr::RValueReference(Box::new(inner)), resolved)
                 }
                 // Pointer-to-member has no DWARF-side canonical
@@ -1020,18 +1084,22 @@ fn translate_data(
                 pdb::ClassKind::Struct => "struct",
                 pdb::ClassKind::Interface => "class",
             };
-            (
-                TypeExpr::Named(aggregate_name(keyword, &class.name.to_string(), class.size)),
-                true,
-            )
+            let name = aggregate_name(keyword, &class.name.to_string(), class.size);
+            ctx.collect
+                .borrow_mut()
+                .push((name.clone(), index, by_value));
+            (TypeExpr::Named(name), true)
         }
-        TypeData::Union(union) => (
-            TypeExpr::Named(aggregate_name("union", &union.name.to_string(), union.size)),
-            true,
-        ),
+        TypeData::Union(union) => {
+            let name = aggregate_name("union", &union.name.to_string(), union.size);
+            ctx.collect
+                .borrow_mut()
+                .push((name.clone(), index, by_value));
+            (TypeExpr::Named(name), true)
+        }
         TypeData::Enumeration(enumeration) => {
             let (underlying, resolved) =
-                translate(ctx, enumeration.underlying_type, depth + 1, path);
+                translate(ctx, enumeration.underlying_type, depth + 1, path, by_value);
             let name = collapse_whitespace(&enumeration.name.to_string());
             let rendered = if name.contains("<unnamed") || name.contains("__unnamed") {
                 format!("enum <anonymous> : {}", underlying.render())
@@ -1041,7 +1109,7 @@ fn translate_data(
             (TypeExpr::Named(rendered), resolved)
         }
         TypeData::Array(array) => {
-            let (element, resolved) = translate(ctx, array.element_type, depth + 1, path);
+            let (element, resolved) = translate(ctx, array.element_type, depth + 1, path, by_value);
             // Dimensions are aggregated byte sizes (`[16, 64]` for
             // `float[4][4]`); element counts need the element size,
             // known only for primitives and sized aggregates.
@@ -1051,7 +1119,9 @@ fn translate_data(
         TypeData::Procedure(procedure) => {
             // Function-pointer target.
             let (return_type, return_resolved) = match procedure.return_type {
-                Some(index) if !ctx.is_no_type(index) => translate(ctx, index, depth + 1, path),
+                Some(index) if !ctx.is_no_type(index) => {
+                    translate(ctx, index, depth + 1, path, true)
+                }
                 _ => (TypeExpr::Named("void".to_string()), true),
             };
             let Some(TypeData::ArgumentList(list)) = ctx.parse(procedure.argument_list) else {
@@ -1076,7 +1146,7 @@ fn translate_data(
                 if list.arguments.len() == 1 && ctx.is_void(argument) {
                     continue;
                 }
-                let (expr, ok) = translate(ctx, argument, depth + 1, path);
+                let (expr, ok) = translate(ctx, argument, depth + 1, path, true);
                 resolved &= ok;
                 let expr = match expr {
                     TypeExpr::Array(element, _) => TypeExpr::Pointer(element, Quals::default()),
@@ -1159,6 +1229,264 @@ fn type_size(ctx: &TypeCtx<'_>, index: TypeIndex, depth: usize) -> Option<u64> {
         }
         TypeData::Modifier(modifier) => type_size(ctx, modifier.underlying_type, depth + 1),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate layout extraction (v0.5, schema v3)
+// ---------------------------------------------------------------------------
+
+const MAX_AGGREGATES: usize = 100_000;
+const MAX_MEMBERS: usize = 100_000;
+const MAX_FIELD_LIST_CHAIN: usize = 1024;
+
+fn pdb_access(value: u8) -> Option<String> {
+    match value {
+        1 => Some("private".to_string()),
+        2 => Some("protected".to_string()),
+        3 => Some("public".to_string()),
+        _ => None,
+    }
+}
+
+impl TypeCtx<'_> {
+    fn extract_aggregates(&self, reachable: Vec<(String, TypeIndex, bool)>) -> Vec<Aggregate> {
+        let mut by_name: BTreeMap<String, Aggregate> = BTreeMap::new();
+        let mut queue = reachable;
+        let mut seen: HashSet<u32> = HashSet::new();
+        while let Some((name, index, by_value)) = queue.pop() {
+            if by_name.len() >= MAX_AGGREGATES && !by_name.contains_key(&name) {
+                merge_aggregate(
+                    &mut by_name,
+                    Aggregate {
+                        name: name.clone(),
+                        kind: name.split(' ').next().unwrap_or("struct").to_string(),
+                        size: None,
+                        alignment: None,
+                        by_value,
+                        resolved: false,
+                        bases: Vec::new(),
+                        members: Vec::new(),
+                        virtual_functions: None,
+                    },
+                );
+                continue;
+            }
+            if !seen.insert(index.0) {
+                if let Some(existing) = by_name.get_mut(&name) {
+                    existing.by_value |= by_value;
+                }
+                continue;
+            }
+            // Resolve forward reference to definition record(s).
+            let candidates: Vec<TypeIndex> = match self.parse(index) {
+                Some(TypeData::Class(class)) if class.properties.forward_reference() => self
+                    .definitions
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| vec![index]),
+                Some(TypeData::Union(union)) if union.properties.forward_reference() => self
+                    .definitions
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| vec![index]),
+                _ => vec![index],
+            };
+            for candidate in candidates {
+                if candidate != index && !seen.insert(candidate.0) {
+                    continue;
+                }
+                self.collect.borrow_mut().clear();
+                let mut aggregate = self.extract_layout(&name, candidate);
+                aggregate.by_value = by_value;
+                merge_aggregate(&mut by_name, aggregate);
+                for nested in self.collect.borrow_mut().drain(..) {
+                    queue.push(nested);
+                }
+            }
+        }
+        let mut out: Vec<Aggregate> = by_name.into_values().collect();
+        out.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+        out
+    }
+
+    fn extract_layout(&self, name: &str, index: TypeIndex) -> Aggregate {
+        let unresolved = |kind: &str| Aggregate {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            size: None,
+            alignment: None,
+            by_value: false,
+            resolved: false,
+            bases: Vec::new(),
+            members: Vec::new(),
+            virtual_functions: None,
+        };
+        let (kind, size, fields) = match self.parse(index) {
+            Some(TypeData::Class(class)) => {
+                if class.properties.forward_reference() {
+                    return unresolved(match class.kind {
+                        pdb::ClassKind::Struct => "struct",
+                        _ => "class",
+                    });
+                }
+                (
+                    match class.kind {
+                        pdb::ClassKind::Struct => "struct",
+                        _ => "class",
+                    },
+                    class.size,
+                    class.fields,
+                )
+            }
+            Some(TypeData::Union(union)) => {
+                if union.properties.forward_reference() {
+                    return unresolved("union");
+                }
+                ("union", union.size, Some(union.fields))
+            }
+            _ => return unresolved("struct"),
+        };
+
+        let mut bases = Vec::new();
+        let mut members = Vec::new();
+        let mut vtable_slots: Vec<(u32, String)> = Vec::new();
+        let mut has_vftable = false;
+        let mut vtable_incomplete = false;
+
+        let mut field_list = fields;
+        let mut chain = 0usize;
+        while let Some(list_index) = field_list {
+            chain += 1;
+            if chain > MAX_FIELD_LIST_CHAIN {
+                return unresolved(kind);
+            }
+            let Some(TypeData::FieldList(list)) = self.parse(list_index) else {
+                break;
+            };
+            field_list = list.continuation;
+            for field in list.fields {
+                match field {
+                    TypeData::Member(member) => {
+                        if members.len() > MAX_MEMBERS {
+                            return unresolved(kind);
+                        }
+                        members.push(self.extract_member(&member));
+                    }
+                    TypeData::BaseClass(base) => {
+                        let (expr, _) = translate(self, base.base_class, 0, &mut Vec::new(), true);
+                        bases.push(AggregateBase {
+                            name: expr.render(),
+                            offset: Some(u64::from(base.offset)),
+                            virtual_base: false,
+                            vbase_vtable_offset: None,
+                            access: pdb_access(base.attributes.access()),
+                        });
+                    }
+                    TypeData::VirtualBaseClass(base) => {
+                        let (expr, _) = translate(self, base.base_class, 0, &mut Vec::new(), true);
+                        bases.push(AggregateBase {
+                            name: expr.render(),
+                            offset: None,
+                            virtual_base: true,
+                            vbase_vtable_offset: Some(u64::from(base.virtual_base_offset)),
+                            access: pdb_access(base.attributes.access()),
+                        });
+                    }
+                    TypeData::VirtualFunctionTablePointer(_) => has_vftable = true,
+                    TypeData::Method(method) => {
+                        if method.attributes.is_virtual()
+                            || method.attributes.is_pure_virtual()
+                            || method.attributes.is_intro_virtual()
+                        {
+                            match method.vtable_offset {
+                                Some(slot) => {
+                                    vtable_slots.push((slot, method.name.to_string().into_owned()))
+                                }
+                                None => vtable_incomplete = true,
+                            }
+                        }
+                    }
+                    TypeData::OverloadedMethod(overloaded) => {
+                        if let Some(TypeData::MethodList(list)) = self.parse(overloaded.method_list)
+                        {
+                            for entry in list.methods {
+                                if entry.attributes.is_virtual()
+                                    || entry.attributes.is_pure_virtual()
+                                    || entry.attributes.is_intro_virtual()
+                                {
+                                    match entry.vtable_offset {
+                                        Some(slot) => vtable_slots
+                                            .push((slot, overloaded.name.to_string().into_owned())),
+                                        None => vtable_incomplete = true,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // StaticMember / Nested / Enumerate: not layout.
+                    _ => {}
+                }
+            }
+        }
+        members.sort_by(|a, b| {
+            a.offset
+                .cmp(&b.offset)
+                .then(a.bit_offset.cmp(&b.bit_offset))
+                .then(a.name.cmp(&b.name))
+        });
+        let virtual_functions = if vtable_incomplete || (has_vftable && vtable_slots.is_empty()) {
+            None
+        } else if vtable_slots.is_empty() {
+            Some(Vec::new())
+        } else {
+            vtable_slots.sort();
+            vtable_slots.dedup();
+            Some(vtable_slots.into_iter().map(|(_, n)| n).collect())
+        };
+        Aggregate {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            size: Some(size),
+            // PDB has no alignment field; never derived.
+            alignment: None,
+            by_value: false,
+            resolved: true,
+            bases,
+            members,
+            virtual_functions,
+        }
+    }
+
+    fn extract_member(&self, member: &pdb::MemberType<'_>) -> AggregateMember {
+        // Bitfield members point at an LF_BITFIELD record.
+        if let Some(TypeData::Bitfield(bitfield)) = self.parse(member.field_type) {
+            let (expr, resolved) =
+                translate(self, bitfield.underlying_type, 0, &mut Vec::new(), true);
+            let rendered = expr.render();
+            return AggregateMember {
+                name: member.name.to_string().into_owned(),
+                declared_type: rendered.clone(),
+                ty: rendered,
+                resolved,
+                offset: Some(member.offset),
+                bit_offset: Some(u64::from(bitfield.position)),
+                bit_size: Some(u64::from(bitfield.length)),
+                access: pdb_access(member.attributes.access()),
+            };
+        }
+        let (expr, resolved) = translate(self, member.field_type, 0, &mut Vec::new(), true);
+        let rendered = expr.render();
+        AggregateMember {
+            name: member.name.to_string().into_owned(),
+            declared_type: rendered.clone(),
+            ty: rendered,
+            resolved,
+            offset: Some(member.offset),
+            bit_offset: None,
+            bit_size: None,
+            access: pdb_access(member.attributes.access()),
+        }
     }
 }
 

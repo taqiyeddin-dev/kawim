@@ -146,11 +146,15 @@ fn run() -> Result<u8> {
                 text.push_str(&format!("{} exported symbol(s)\n", report.count));
                 if let Some(debug_info) = &report.debug_info {
                     text.push_str(&format!(
-                        "Signatures: {}/{} exported functions (debug info: {}, {})\n",
+                        "Signatures: {}/{} exported functions (debug info: {}, {}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}\n",
                         debug_info.signatures,
                         debug_info.functions,
                         debug_info.kind,
-                        debug_info.origin
+                        debug_info.origin,
+                        debug_info.layouts_resolved,
+                        debug_info.aggregates,
+                        debug_info.noexcept_known,
+                        debug_info.signatures
                     ));
                 }
                 for s in &report.symbols {
@@ -202,12 +206,18 @@ fn run() -> Result<u8> {
                         }
                         _ => " (no debug info)".to_string(),
                     };
+                    let layouts = kawim::contract_layout_coverage(&contract);
+                    let noexcept = kawim::contract_noexcept_coverage(&contract);
                     eprintln!(
-                        "wrote contract for {} symbol(s) to {}; signatures for {}/{} exported functions{}",
+                        "wrote contract for {} symbol(s) to {}; signatures for {}/{} exported functions; layouts {}/{} aggregates resolved; noexcept recorded for {}/{}{}",
                         contract.symbols.len(),
                         output.display(),
                         coverage.signatures,
                         coverage.functions,
+                        layouts.resolved,
+                        layouts.aggregates,
+                        noexcept.signatures,
+                        noexcept.functions,
                         debug_note
                     );
                 }
