@@ -1,0 +1,5 @@
+LIBRARY pe_fwd
+EXPORTS
+    real_fn
+    exported_data DATA
+    forwarded_fn=NTDLL.RtlFoo
