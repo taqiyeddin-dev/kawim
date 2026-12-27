@@ -4,12 +4,14 @@
 //! Mach-O), extracting a YAML behavioral contract from it, and verifying
 //! a newer binary against a contract. Comparison covers exported
 //! symbols, GNU versions, sizes, immediate constants from x86
-//! disassembly, and — when DWARF debug info is present — function
-//! signatures. Struct layouts and preconditions are not covered yet.
+//! disassembly, and — when DWARF (ELF/Mach-O) or PDB (PE) debug info
+//! is present — function signatures. Struct layouts and
+//! preconditions are not covered yet.
 //! See `PLAN.md`.
 
 mod contract;
 mod dwarf;
+mod pdb;
 mod signature;
 
 pub use contract::{
@@ -55,7 +57,7 @@ pub struct Symbol {
     /// Architecture slice for fat Mach-O binaries (e.g. "arm64",
     /// "x86_64"), else null.
     pub arch: Option<String>,
-    /// Function signature from DWARF debug info. Only present when
+    /// Function signature from debug info. Only present when
     /// requested via `inspect --signatures`; omitted otherwise so
     /// the default JSON schema is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,10 +86,10 @@ pub fn inspect(path: &Path, filter: Option<&str>) -> Result<Report> {
     inspect_with_options(path, filter, false, &ExtractOptions::default())
 }
 
-/// Inspect with optional DWARF signature extraction.
+/// Inspect with optional signature extraction.
 ///
 /// When `signatures` is true, each exported function with usable
-/// DWARF debug info carries its signature, and the report includes
+/// debug info (DWARF or PDB) carries its signature, and the report includes
 /// debug-info provenance and coverage counts for the shown symbols.
 pub fn inspect_with_options(
     path: &Path,
@@ -176,6 +178,8 @@ pub(crate) struct Entry {
     pub constants: Vec<u64>,
     /// Candidate addresses for DWARF low_pc matching.
     pub match_addresses: Vec<u64>,
+    /// PE forwarded export: no code in this image.
+    pub forwarded: bool,
 }
 
 /// Parse a binary and return its format and exported-symbol entries,
@@ -422,6 +426,7 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
             detected_arch: detected_arch.clone(),
             constants,
             match_addresses: vec![sym.st_value],
+            forwarded: false,
         });
     }
     out
@@ -462,20 +467,33 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                 return None;
             }
             let rva = export.rva as u64;
+            let forwarded = export.reexport.is_some();
+            // Data exports (vtables, exported variables) live in
+            // non-executable sections. Classify them as objects so
+            // they stay out of the signature-coverage denominator,
+            // exactly as ELF object symbols do. Forwarded exports
+            // keep kind "export": they name a function elsewhere
+            // and count in the denominator, unsigned. An RVA in no
+            // section cannot be proven data, so it stays "export".
+            let section = pe.sections.iter().find(|sec| {
+                let start = sec.virtual_address as u64;
+                let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+                rva >= start && rva < start.saturating_add(span)
+            });
+            let executable = section
+                .map(|sec| sec.characteristics & 0x2000_0000 != 0)
+                .unwrap_or(false);
+            let kind = if !forwarded && section.is_some() && !executable {
+                "object"
+            } else {
+                "export"
+            };
             // Constants: x86/x86-64 only, not for forwarded exports
             // (their "code" is a forwarder string), and only when the
             // RVA lands in an executable section (data exports would
             // otherwise decode as garbage constants).
             let constants = match bitness {
-                Some(bitness) if export.reexport.is_none() => {
-                    let section = pe.sections.iter().find(|sec| {
-                        let start = sec.virtual_address as u64;
-                        let span = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
-                        rva >= start && rva < start.saturating_add(span)
-                    });
-                    let executable = section
-                        .map(|sec| sec.characteristics & 0x2000_0000 != 0)
-                        .unwrap_or(false);
+                Some(bitness) if !forwarded => {
                     if !executable {
                         Vec::new()
                     } else {
@@ -516,7 +534,7 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                     // with section layout.
                     address: rva,
                     size: export.size as u64,
-                    kind: "export".to_string(),
+                    kind: kind.to_string(),
                     binding: "global".to_string(),
                     version: None,
                     default_version: true,
@@ -526,6 +544,7 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                 detected_arch: detected_arch.clone(),
                 constants,
                 match_addresses: vec![rva],
+                forwarded,
             })
         })
         .collect()
@@ -621,6 +640,7 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
                     },
                     detected_arch: detected_arch.clone(),
                     constants,
+                    forwarded: false,
                     match_addresses: {
                         let mut addrs = vec![e.offset];
                         if let Some(abs) = base.checked_add(e.offset) {

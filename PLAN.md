@@ -55,9 +55,10 @@ goblin; CI runs on Linux, Windows, and macOS.
   arch, size, and immediate constants from x86/x86-64 disassembly
   (iced-x86), mapped through ELF PT_LOAD segments, PE sections, and
   Mach-O segments. Non-x86/object/version symbols record no constants.
-- DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b).
-  Still open: PDB parsing (v0.4), split DWARF (v0.3.x), struct
-  sizes/layouts, and constants for ARM64. Design:
+- DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b);
+  PDB signatures in v0.4.0 (Phase 4d, implemented locally, not yet
+  published). Still open: split DWARF, struct sizes/layouts, and
+  constants for ARM64. Design:
   [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
 ### Phase 4 — Verify & diff ✅ (v0.2.0)
@@ -88,8 +89,8 @@ goblin; CI runs on Linux, Windows, and macOS.
   gcc-vs-clang zero signature changes, OpenSSL 3.0.13 debug build
   libcrypto 5366/5377 (99.80%) and libssl 517/517, stripped verify
   0 breaking. Mach-O fixture + dSYM checked in and tested.
-- Still open: PDB (v0.4), split DWARF (v0.3.x), ARM64 constants,
-  struct layout diffing.
+- Still open at the time: PDB (landed in Phase 4d), split DWARF,
+  ARM64 constants, struct layout diffing.
 
 ### Phase 4c — Strict verify ✅ (v0.3.1, local; publishing after review + green CI)
 - Opt-in `--strict-signatures` on `verify`: signature findings that
@@ -101,6 +102,26 @@ goblin; CI runs on Linux, Windows, and macOS.
   contracts with strict mode are an explicit error, never a vacuous
   pass. Design:
   [docs/design-strict-verify.md](docs/design-strict-verify.md).
+
+### Phase 4d — PDB signatures ✅ (v0.4.0, implemented locally; not yet published)
+- PE signature extraction from PDB: `--pdb` + same-stem sibling
+  auto-discovery, mandatory exact CodeView GUID+age identity check
+  (mismatch = hard error), `LF_PROCEDURE`/`LF_MFUNCTION` via the
+  `pdb` crate, shared canonical renderer, matching by exact name
+  then RVA with an ICF guard, calling conventions recorded.
+- Honest asymmetry: PDB procedure types do not preserve typedef
+  names, so `declared_type` equals the canonical type and an
+  internal aggregate tag rename can read as breaking; disclosed,
+  not guessed around via `S_UDT`.
+- Gate order as v0.3.0: design → spike (mbedTLS real pair
+  1190/1190 signed, cross-format ELF-vs-PE canonical equality
+  modulo enumerated data-model differences) → implementation.
+  Merge only on green CI on Linux, Windows, and macOS (Windows CI
+  regenerates MSVC fixtures; skip is a failure). MSVC record
+  shapes, OMAP on a real MSVC optimized DLL, incremental-link age
+  pairs, and OpenSSL Windows coverage remain unverified until that
+  CI runs. Design:
+  [docs/design-pdb-signatures.md](docs/design-pdb-signatures.md).
 
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.

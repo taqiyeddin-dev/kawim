@@ -38,7 +38,7 @@ cargo build --release
 ## Quick Start
 
 ```sh
-# 1. See what a library exports (add --signatures for DWARF signatures)
+# 1. See what a library exports (add --signatures for debug-info signatures)
 kawim inspect libfoo.so --signatures
 
 # 2. Snapshot its behavioral contract before an update
@@ -60,30 +60,44 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.3.1 (inspect + extract + verify + DWARF signatures + strict verify)
+## Status: v0.4.0 (inspect + extract + verify + DWARF/PDB signatures + strict verify)
+
+Implemented locally; not yet published. The latest published
+release is v0.3.1.
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
-verification/diffing, and — when DWARF debug info is present —
-function signature extraction and ABI-level diffing. Deeper analysis
+verification/diffing, and — when DWARF or PDB debug info is
+present — function signature extraction and ABI-level diffing. Deeper analysis
 (symbolic execution, fuzzing witnesses) is still planned.
 
 - `kawim inspect <file>` lists the **exported symbols** of an ELF
   (`.so`), PE (`.dll`/`.exe`), or Mach-O (`.dylib`) binary, including
-  GNU symbol versions on ELF. `--signatures` adds DWARF function
-  signatures and coverage.
+  GNU symbol versions on ELF. `--signatures` adds function
+  signatures (DWARF on ELF/Mach-O, PDB on PE) and coverage.
 - `kawim extract <file>` writes a deterministic **YAML behavioral
   contract** (schema v2): per symbol, its kind, binding, GNU
   version, size, immediate constants from x86/x86-64 disassembly,
-  and its DWARF signature when debug info exists.
+  and its signature when debug info exists.
 - `kawim verify <new-file> --against <contract.yaml>` compares a newer
   binary against a contract and classifies every change as
   **breaking**, **suspicious**, or **compatible**. Schema v1
   contracts from v0.2.0 remain readable.
 
-Signatures come from DWARF only in v0.3: embedded `.debug_*` (ELF),
-`__DWARF` sections / `.dSYM` bundles (Mach-O, auto-discovered next
-to the binary), or an explicit `--debug-info <path>`. Stripped
+Signatures come from DWARF on ELF/Mach-O — embedded `.debug_*`,
+`__DWARF` sections / `.dSYM` bundles (auto-discovered next to the
+binary), or an explicit `--debug-info <path>` — and from PDB on PE:
+an explicit `--pdb <path>` or a same-stem sibling PDB, verified
+exactly against the binary's CodeView GUID/age before any signature
+is read. A mismatched PDB is a hard error, never a warning: a stale
+PDB must not produce confident wrong signatures. Calling
+conventions recorded in PDB are diffed. PDB procedure types do not
+preserve typedef names, so for PDB signatures `declared_type`
+equals the canonical type; a typedef rename is invisible (the ABI
+did not change), a typedef retarget is still caught, and renaming
+an internal aggregate tag behind a public typedef can read as
+breaking from PDB where DWARF would call it compatible — a bounded
+limitation of the PDB format, disclosed rather than guessed around. Stripped
 binaries simply have no signatures — coverage is always reported
 (`signatures for N/M exported functions`) and absence is classified
 as unverifiable, never as breaking by default. For CI gates that
@@ -95,14 +109,13 @@ Strict mode against a contract with no signatures is an explicit
 error. Identical unresolved type text remains "no change" even in
 strict mode — a documented blind spot that avoids false positives
 on opaque types. Not implemented yet (see
-[PLAN.md](PLAN.md)): PDB signatures for PE (v0.4; `--pdb` is a clean
-error today), split DWARF `.dwp`/`.dwo` (v0.3.x), struct
+[PLAN.md](PLAN.md)): split DWARF `.dwp`/`.dwo`, struct
 layouts/sizes, and pre/postconditions. Signature diffing does not
 yet record `noexcept`, default arguments, or struct member layout —
 a change confined to those will not be reported as breaking.
 Constants are only extracted on x86/x86-64; other architectures
 record an empty list (signatures work on any architecture with
-DWARF). kawim will not pretend otherwise.
+DWARF/PDB debug info). kawim will not pretend otherwise.
 
 ## Usage
 
@@ -116,8 +129,10 @@ kawim inspect /usr/lib/x86_64-linux-gnu/libc.so.6 --filter malloc
 # Machine-readable output
 kawim inspect libfoo.so --json > libfoo.json
 
-# List exported symbols with DWARF signatures and coverage
+# List exported symbols with signatures and coverage
 kawim inspect libfoo.so --signatures
+kawim inspect foo.dll --signatures          # PDB sibling auto-discovered
+kawim inspect foo.dll --signatures --pdb foo.pdb
 
 # Extract a behavioral contract from the version you ship today
 kawim extract libfoo.so --output foo.contract.yaml
@@ -125,6 +140,9 @@ kawim extract libfoo.so --output foo.contract.yaml
 # With separate debug info (ELF debug file or .dSYM bundle)
 kawim extract libfoo.so --debug-info libfoo.so.debug --output foo.contract.yaml
 kawim extract libfoo.dylib --debug-info libfoo.dylib.dSYM --output foo.contract.yaml
+
+# PE with an explicit PDB (identity-verified against the DLL)
+kawim extract foo.dll --pdb foo.pdb --output foo.contract.yaml
 
 # Later, verify the vendor's update against that contract
 kawim verify libfoo_v2.so --against foo.contract.yaml
@@ -182,7 +200,7 @@ Contracts are deterministic — no timestamps, no absolute paths
 ```yaml
 schema_version: 2
 tool: kawim
-tool_version: 0.3.1
+tool_version: 0.4.0
 source:
   file: libz.so.1
   format: ELF
@@ -224,13 +242,14 @@ Per symbol: `name`, `kind`, `binding`, `version` (omitted when
 unversioned), `default_version`, `arch` (when known), `size` (0 when
 the format does not record one), `constants` — immediate constants
 from disassembling the function body on x86/x86-64, as hex strings —
-and `signature` when DWARF debug info provided one. A signature
+and `signature` when debug info provided one. A signature
 records its source and match method, containing class, return type
 and parameters as both resolved canonical types (`type`, used for
 comparison) and declared types (`declared_type`, typedef names and
 `restrict` preserved, used for display), an explicit `resolved`
 flag per type, and the variadic flag. The `source.debug_info` block
-records provenance (`embedded`, `external-file`, `dsym`, or `none`)
+records provenance (`embedded`, `external-file`, `dsym`, `sibling`,
+or `none`)
 and signature coverage. Contract files are written atomically.
 Trivial immediates (magnitude <= 255, and all-ones masks like
 `0xffffffff`) are excluded as noise; memory displacements are excluded
@@ -287,11 +306,12 @@ unsupported contract schema version).
    classification, text/Markdown/JSON reports, CI exit codes. ✅
 4. **DWARF signatures** — schema v2, `inspect --signatures`,
    ABI-level signature diffing with coverage reporting. ✅ (v0.3.0)
-5. **PDB signatures** — PE debug info with exact GUID/age checking
-   (v0.4), split DWARF (v0.3.x), struct layout diffing.
-6. **Deeper analysis (optional)** — symbolic execution, guided
+5. **PDB signatures** — PE debug info with exact GUID/age checking.
+   ✅ (v0.4.0, implemented locally; not yet published)
+6. **Split DWARF, struct layout diffing.**
+7. **Deeper analysis (optional)** — symbolic execution, guided
    fuzzing witnesses.
-7. **Distribution** — GitHub Releases, Homebrew, winget/Scoop, crates.io.
+8. **Distribution** — GitHub Releases, Homebrew, winget/Scoop, crates.io.
 
 See [PLAN.md](PLAN.md) for the full plan and [CHANGELOG.md](CHANGELOG.md)
 for release notes.

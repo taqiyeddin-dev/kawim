@@ -44,6 +44,9 @@ pub struct ExportRef {
     pub addresses: Vec<u64>,
     pub arch: Option<String>,
     pub kind: String,
+    /// PE forwarded export (`NTDLL.RtlFoo`): no code in this image,
+    /// so no signature ever attaches.
+    pub forwarded: bool,
 }
 
 impl ExportRef {
@@ -78,8 +81,8 @@ impl SliceSource {
 /// Source priority: explicit `--debug-info`, embedded DWARF, then a
 /// sibling `<file>.dSYM` bundle. Returns `None` when no debug info
 /// exists (stripped binary) — signatures are enrichment, never a
-/// requirement. PE binaries have no DWARF path in v0.3 (PDB is v0.4);
-/// passing `--debug-info` for one is a clean error.
+/// requirement. PE binaries have no DWARF path (PDB is v0.4, see
+/// `pdb.rs`); passing `--debug-info` for one is a clean error.
 pub fn collect_signatures(
     binary_bytes: &[u8],
     format: &str,
@@ -90,7 +93,7 @@ pub fn collect_signatures(
     if format == "PE" {
         if debug_info.is_some() {
             return Err(anyhow!(
-                "--debug-info does not apply to PE binaries; PDB signature extraction is planned for v0.4"
+                "--debug-info does not apply to PE binaries; use --pdb for PDB signature extraction"
             ));
         }
         return Ok(None);
@@ -155,7 +158,7 @@ fn load_external(path: &Path) -> Result<(Vec<SliceSource>, &'static str)> {
         .unwrap_or_default();
     if name.ends_with(".dwp") || name.ends_with(".dwo") {
         return Err(anyhow!(
-            "split DWARF (.dwp/.dwo) is not supported in v0.3.0; planned for v0.3.x"
+            "split DWARF (.dwp/.dwo) is not supported yet; planned for a future release"
         ));
     }
     if path.is_dir() {

@@ -3,6 +3,41 @@
 All notable changes to kawim are documented here. This project is an
 initial MVP, not the final product.
 
+## 0.4.0
+
+Implemented locally; not yet published.
+
+- PDB function signatures for PE binaries: `kawim extract`,
+  `verify`, and `inspect --signatures` accept `--pdb <path>`, and a
+  same-stem sibling PDB (or the RSDS basename beside the binary) is
+  auto-discovered. The PDB is verified exactly against the
+  binary's CodeView GUID/age before any signature is read; a
+  mismatch — explicit or auto-discovered — is a hard error naming
+  both identities. There is no `--force-pdb`.
+- Signatures come from `LF_PROCEDURE`/`LF_MFUNCTION` via the `pdb`
+  crate, rendered by the same canonical renderer as DWARF, matched
+  to exports by exact name then RVA (address-map/OMAP aware) with
+  an ICF guard: folded twins never attach by address. Calling
+  conventions are recorded and diffed. Coverage, strict mode, and
+  `--min-signature-coverage` behave on PE exactly as on ELF/Mach-O.
+- Honest asymmetry: PDB procedure types do not preserve typedef
+  names, so `declared_type` equals the canonical type. A typedef
+  rename is invisible (ABI unchanged), a typedef retarget is still
+  caught, and an internal aggregate tag rename behind a public
+  typedef can read as breaking from PDB — a bounded PDB-format
+  limitation, disclosed in the README.
+- PE data exports (vtables, exported variables in non-executable
+  sections) are now kind `object` and excluded from the signature
+  coverage denominator, like ELF object symbols. Contracts from
+  earlier versions that recorded them as `export` do not report a
+  kind change for the relabeling alone. Forwarded exports remain
+  kind `export`, counted and unsigned.
+- Validated on a real mbedTLS 3.6.2 Windows DLL+PDB pair:
+  1190/1190 exported functions signed. MSVC-produced fixtures are
+  regenerated and tested in Windows CI; MSVC record shapes, OMAP
+  on a real MSVC optimized DLL, and OpenSSL Windows coverage are
+  unverified until that CI runs.
+
 ## 0.3.1
 
 - Strict verify (opt-in): `kawim verify --strict-signatures`

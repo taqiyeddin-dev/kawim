@@ -21,5 +21,14 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      # MSVC-produced PDB fixtures are regenerated and tested in
+      # place; a skipped/failed regeneration fails the job (the
+      # test asserts the fixtures exist under this env flag).
+      - name: Regenerate MSVC PDB fixtures
+        if: matrix.os == 'windows-latest'
+        shell: cmd
+        run: tests\fixtures\make_pdb_fixtures.bat
       - name: Test
+        env:
+          KAWIM_REQUIRE_MSVC_FIXTURES: ${{ matrix.os == 'windows-latest' && '1' || '' }}
         run: cargo test

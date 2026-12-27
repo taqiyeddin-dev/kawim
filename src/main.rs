@@ -9,8 +9,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 ///
 /// Behavioral contract diffing for closed-source binaries: inspect a
 /// binary's exported symbols, extract a YAML behavioral contract, and
-/// verify a newer binary against that contract. When DWARF debug
-/// info is present, function signatures are extracted and diffed.
+/// verify a newer binary against that contract. When DWARF or PDB
+/// debug info is present, function signatures are extracted and diffed.
 /// Not the final product (see README.md).
 #[derive(Parser)]
 #[command(name = "kawim", version, about, long_about = None)]
@@ -31,7 +31,8 @@ enum Command {
         /// Emit machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
-        /// Also extract function signatures from DWARF debug info.
+        /// Also extract function signatures from debug info
+        /// (DWARF for ELF/Mach-O, PDB for PE).
         #[arg(long)]
         signatures: bool,
         /// DWARF source: a .dSYM bundle or a separate ELF/Mach-O
@@ -39,8 +40,8 @@ enum Command {
         /// sibling <file>.dSYM.
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
-        /// PDB file for PE binaries (planned for v0.4; currently a
-        /// clean error).
+        /// PDB file for PE binaries, verified against the binary's
+        /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
         pdb: Option<PathBuf>,
     },
@@ -48,8 +49,8 @@ enum Command {
     ///
     /// The contract is a deterministic snapshot (no timestamps, no
     /// absolute paths) of exported symbols, GNU versions, sizes,
-    /// immediate constants from x86/x86-64 disassembly, and DWARF
-    /// function signatures when debug info is present.
+    /// immediate constants from x86/x86-64 disassembly, and function
+    /// signatures when DWARF/PDB debug info is present.
     Extract {
         /// Path to the binary (.so, .dll, .dylib, executable, ...).
         path: PathBuf,
@@ -65,8 +66,8 @@ enum Command {
         /// sibling <file>.dSYM.
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
-        /// PDB file for PE binaries (planned for v0.4; currently a
-        /// clean error).
+        /// PDB file for PE binaries, verified against the binary's
+        /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
         pdb: Option<PathBuf>,
     },
@@ -87,8 +88,8 @@ enum Command {
         /// separate ELF/Mach-O file carrying DWARF.
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
-        /// PDB file for PE binaries (planned for v0.4; currently a
-        /// clean error).
+        /// PDB file for PE binaries, verified against the binary's
+        /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
         pdb: Option<PathBuf>,
         /// Treat signatures that cannot be verified in the new
