@@ -60,9 +60,9 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.5.0 implemented locally, not yet published (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
+## Status: v0.5.0 (published) (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
 
-v0.4.0 is published on GitHub Releases and crates.io (`cargo install kawim`); v0.5.0 (struct layout diffing, noexcept tri-state, schema v3) is implemented locally and not yet published.
+Published on GitHub Releases and crates.io (`cargo install kawim`).
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
@@ -316,7 +316,7 @@ unsupported contract schema version).
    ABI-level signature diffing with coverage reporting. ✅ (v0.3.0)
 5. **PDB signatures** — PE debug info with exact GUID/age checking.
    ✅ (v0.4.0, published)
-6. **Struct layout diffing + noexcept tri-state** — schema v3. ✅ (v0.5.0, implemented locally, not yet published)
+6. **Struct layout diffing + noexcept tri-state** — schema v3. ✅ (v0.5.0, published)
 7. **Split DWARF, ARM64 constants.**
 8. **Deeper analysis (optional)** — symbolic execution, guided
    fuzzing witnesses.

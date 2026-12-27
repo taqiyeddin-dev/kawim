@@ -5,7 +5,7 @@ initial MVP, not the final product.
 
 ## 0.5.0
 
-Implemented locally; not yet published.
+Published on GitHub Releases and crates.io.
 
 - Struct/class/union **layout diffing** (contract schema v3):
   aggregates reachable from exported signatures are recorded with

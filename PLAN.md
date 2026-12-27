@@ -123,7 +123,7 @@ goblin; CI runs on Linux, Windows, and macOS.
   CI runs. Design:
   [docs/design-pdb-signatures.md](docs/design-pdb-signatures.md).
 
-### Phase 4e — Struct layout, noexcept, ARM64 constants (layout+noexcept implemented locally as v0.5.0, not yet published; ARM64 constants designed, not implemented)
+### Phase 4e — Struct layout, noexcept, ARM64 constants (layout+noexcept published as v0.5.0; ARM64 constants designed, not implemented)
 - Design: [docs/design-struct-layout-noexcept-arm64.md](docs/design-struct-layout-noexcept-arm64.md).
   User-confirmed gaps: struct field insertion, noexcept removal, and
   ARM64 constant changes currently verify as OK.
