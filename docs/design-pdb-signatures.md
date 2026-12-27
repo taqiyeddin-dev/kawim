@@ -1,6 +1,6 @@
 # Design: PDB signature extraction (v0.4.0)
 
-Status: **implemented locally as v0.4.0; not yet published.** Spike
+Status: **implemented and published as v0.4.0** (merged in PR #9 after Linux/Windows/macOS CI success incl. MSVC fixture generation; GitHub Release and crates.io published). Spike
 run 2026-12-27, findings folded in below ("Spike results");
 implementation followed the same gate as v0.3.0: design → spike →
 implementation → merge only on green CI on Linux, Windows, and
