@@ -56,8 +56,7 @@ goblin; CI runs on Linux, Windows, and macOS.
   (iced-x86), mapped through ELF PT_LOAD segments, PE sections, and
   Mach-O segments. Non-x86/object/version symbols record no constants.
 - DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b);
-  PDB signatures in v0.4.0 (Phase 4d, implemented locally, not yet
-  published). Still open: split DWARF, struct sizes/layouts, and
+  PDB signatures in v0.4.0 (Phase 4d, published). Still open: split DWARF, struct sizes/layouts, and
   constants for ARM64. Design:
   [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
@@ -103,7 +102,7 @@ goblin; CI runs on Linux, Windows, and macOS.
   pass. Design:
   [docs/design-strict-verify.md](docs/design-strict-verify.md).
 
-### Phase 4d — PDB signatures ✅ (v0.4.0, implemented locally; not yet published)
+### Phase 4d — PDB signatures ✅ (v0.4.0, published)
 - PE signature extraction from PDB: `--pdb` + same-stem sibling
   auto-discovery, mandatory exact CodeView GUID+age identity check
   (mismatch = hard error), `LF_PROCEDURE`/`LF_MFUNCTION` via the
@@ -123,15 +122,34 @@ goblin; CI runs on Linux, Windows, and macOS.
   CI runs. Design:
   [docs/design-pdb-signatures.md](docs/design-pdb-signatures.md).
 
+### Phase 4e — Struct layout, noexcept, ARM64 constants (designed, not implemented)
+- Design: [docs/design-struct-layout-noexcept-arm64.md](docs/design-struct-layout-noexcept-arm64.md).
+  User-confirmed gaps: struct field insertion, noexcept removal, and
+  ARM64 constant changes currently verify as OK.
+- Struct layout: aggregates reachable from exported signatures only
+  (DWARF members/bases/bitfields/vtable slots; PDB LF_MEMBER/
+  LF_BCLASS/LF_BITFIELD), schema v3, appended-field rule split by
+  by-value vs pointer-only usage, internal-tag fingerprint pairing.
+- noexcept: verified empirically that DWARF (gcc/clang) and PDB
+  (clang-cl) do not encode it; tri-state `true|false|null` recorded
+  only from sources that state it, coverage reported, strict mode
+  fails on unknown. No eh_frame heuristics.
+- ARM64 constants: hand-rolled subset decoder (movz/movk chains,
+  add/cmp/logical immediates, unrelocated literal pools; adrp
+  address materialization excluded), spike-gated against
+  llvm-objdump; no schema change.
+- Sequencing: v0.5.0 layout+noexcept (schema v3), then ARM64
+  constants separately. Gate order design → spike → implementation.
+
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.
 - Guided fuzzing (AFL++) to collect witness inputs.
 - Only if Phases 1–4 have users asking for it. Not required for the
   tool to be useful, and not part of the current release.
 
-### Phase 6 — Distribution (release automation ready; first publish pending)
+### Phase 6 — Distribution (release automation ready; published on GitHub Releases and crates.io)
 GitHub Releases with per-platform binaries + SHA256: the release
-workflow (`.github/workflows/release.yml`) is ready locally — pushing
+workflow (`.github/workflows/release.yml`) is in place — pushing
 a `v*` tag builds and tests on Linux x86_64, Windows x86_64, and
 macOS arm64 + Intel, then publishes archives and `SHA256SUMS` with
 notes from CHANGELOG. The first tag/release and the crates.io publish

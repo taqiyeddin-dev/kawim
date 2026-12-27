@@ -62,8 +62,7 @@ have the right to use.
 
 ## Status: v0.4.0 (inspect + extract + verify + DWARF/PDB signatures + strict verify)
 
-Implemented locally; not yet published. The latest published
-release is v0.3.1.
+Published on GitHub Releases and crates.io (`cargo install kawim`).
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
@@ -307,7 +306,7 @@ unsupported contract schema version).
 4. **DWARF signatures** — schema v2, `inspect --signatures`,
    ABI-level signature diffing with coverage reporting. ✅ (v0.3.0)
 5. **PDB signatures** — PE debug info with exact GUID/age checking.
-   ✅ (v0.4.0, implemented locally; not yet published)
+   ✅ (v0.4.0, published)
 6. **Split DWARF, struct layout diffing.**
 7. **Deeper analysis (optional)** — symbolic execution, guided
    fuzzing witnesses.
