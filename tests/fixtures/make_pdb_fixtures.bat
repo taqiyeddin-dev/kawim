@@ -30,11 +30,27 @@ link /nologo /dll /debug /pdb:"%OUT%\pe_c_o2.pdb" /out:"%OUT%\pe_c_o2.dll" /node
 cl /nologo /c /Zi /GS- /GR- /O2 /EHsc- /Fo"%OUT%\pe_cpp_o2.obj" /Fd"%OUT%\pe_cpp_o2.pdb" "%FIXTURES%fixture_pe.cpp" || exit /b 1
 link /nologo /dll /debug /pdb:"%OUT%\pe_cpp_o2.pdb" /out:"%OUT%\pe_cpp_o2.dll" /nodefaultlib /noentry "%OUT%\pe_cpp_o2.obj" || exit /b 1
 
-cl /nologo /c /Zi /GS- /GR- /O2 /Fo"%OUT%\layout_pe.obj" /Fd"%OUT%\layout_pe.pdb" "%FIXTURES%fixture_layout_pe.c" || exit /b 1
-link /nologo /dll /debug /pdb:"%OUT%\layout_pe.pdb" /out:"%OUT%\layout_pe.dll" /nodefaultlib /noentry "%OUT%\layout_pe.obj" || exit /b 1
+rem The layout fixtures pass large structs by value, so MSVC /O2
+rem emits CRT references (memcpy/_fltused class) that pull CRT
+rem startup objects via the embedded /DEFAULTLIB directive despite
+rem /nodefaultlib /noentry, failing with unresolved main referenced
+rem in invoke_main. /Zl omits that directive, and a stub object
+rem satisfies main/DllMain and the CRT helpers directly, with an
+rem explicit entry point instead of /noentry. The stubs are not
+rem exported, so signatures and layouts are unaffected.
+> "%OUT%\layout_stub.c" echo int _fltused = 0;
+>>"%OUT%\layout_stub.c" echo int main(void) { return 0; }
+>>"%OUT%\layout_stub.c" echo int __stdcall DllMain(void *h, unsigned long r, void *p) { return 1; }
+>>"%OUT%\layout_stub.c" echo void *memcpy(void *d, const void *s, unsigned long long n) { unsigned char *dd = d; const unsigned char *ss = s; unsigned long long i; for (i = 0; i != n; i++) dd[i] = ss[i]; return d; }
+>>"%OUT%\layout_stub.c" echo void *memmove(void *d, const void *s, unsigned long long n) { unsigned char *dd = d; const unsigned char *ss = s; unsigned long long i; if (dd == ss) return d; if (ss ^< dd) { for (i = n; i != 0; i--) dd[i-1] = ss[i-1]; } else { for (i = 0; i != n; i++) dd[i] = ss[i]; } return d; }
+>>"%OUT%\layout_stub.c" echo void *memset(void *d, int v, unsigned long long n) { unsigned char *dd = d; unsigned long long i; for (i = 0; i != n; i++) dd[i] = (unsigned char)v; return d; }
+cl /nologo /c /GS- /GR- /Od /Zl /Fo"%OUT%\layout_stub.obj" "%OUT%\layout_stub.c" || exit /b 1
 
-cl /nologo /c /Zi /GS- /GR- /O2 /EHsc- /Fo"%OUT%\layout_pe_cpp.obj" /Fd"%OUT%\layout_pe_cpp.pdb" "%FIXTURES%fixture_layout_pe.cpp" || exit /b 1
-link /nologo /dll /debug /pdb:"%OUT%\layout_pe_cpp.pdb" /out:"%OUT%\layout_pe_cpp.dll" /nodefaultlib /noentry "%OUT%\layout_pe_cpp.obj" || exit /b 1
+cl /nologo /c /Zi /GS- /GR- /O2 /Zl /Fo"%OUT%\layout_pe.obj" /Fd"%OUT%\layout_pe.pdb" "%FIXTURES%fixture_layout_pe.c" || exit /b 1
+link /nologo /dll /debug /pdb:"%OUT%\layout_pe.pdb" /out:"%OUT%\layout_pe.dll" /nodefaultlib /entry:DllMain "%OUT%\layout_pe.obj" "%OUT%\layout_stub.obj" || exit /b 1
+
+cl /nologo /c /Zi /GS- /GR- /O2 /EHsc- /Zl /Fo"%OUT%\layout_pe_cpp.obj" /Fd"%OUT%\layout_pe_cpp.pdb" "%FIXTURES%fixture_layout_pe.cpp" || exit /b 1
+link /nologo /dll /debug /pdb:"%OUT%\layout_pe_cpp.pdb" /out:"%OUT%\layout_pe_cpp.dll" /nodefaultlib /entry:DllMain "%OUT%\layout_pe_cpp.obj" "%OUT%\layout_stub.obj" || exit /b 1
 
 del "%OUT%\*.obj" "%OUT%\*.lib" "%OUT%\*.exp" 2>nul
 echo MSVC PDB fixtures written to %OUT%
