@@ -17,6 +17,17 @@ gcc -g -O2 -fPIC -shared fixture_break_return.c   -o c_break_return.so
 gcc -g -O2 -fPIC -shared fixture_param_rename.c   -o c_param_rename.so
 gcc -g -O2 -fPIC -shared fixture_typedef_rename.c -o c_typedef_rename.so
 cp c_gcc_o2.so c_stripped.so && strip c_stripped.so
+# Layout fixtures (schema v3):
+gcc   -g -O2 -fPIC -shared fixture_layout.c -o layout_gcc_o2.so
+gcc   -g -O0 -fPIC -shared fixture_layout.c -o layout_gcc_o0.so
+clang -g -O2 -fPIC -shared fixture_layout.c -o layout_clang_o2.so
+clang -g -O0 -fPIC -shared fixture_layout.c -o layout_clang_o0.so
+g++     -g -O2 -fPIC -shared fixture_layout.cpp -o layout_cpp_gcc_o2.so
+clang++ -g -O2 -fPIC -shared fixture_layout.cpp -o layout_cpp_clang_o2.so
+gcc -g -O2 -fPIC -shared fixture_layout_insert.c          -o layout_insert.so
+gcc -g -O2 -fPIC -shared fixture_layout_append_padding.c  -o layout_append_padding.so
+gcc -g -O2 -fPIC -shared fixture_layout_append_growing.c  -o layout_append_growing.so
+gcc -g -O2 -fPIC -shared fixture_layout_rename.c          -o layout_rename.so
 ```
 
 Mach-O fixture (clang + ld64.lld + dsymutil):
@@ -64,6 +75,8 @@ build pe_typedef_retarget /O2 fixture_pe_typedef_retarget.c
 #   pe_x86: fixture_pe_x86.c
 # Forwarded/data exports: lld-link /def:fixture_pe_fwd.def
 #   pe_fwd: fixture_pe_fwd.c
+build layout_pe /Od fixture_layout_pe.c
+build layout_pe_cpp /Od fixture_layout_pe.cpp
 # Assembly export: llvm-ml64 fixture_pe_asm.asm + fixture_pe_asm.c,
 #   lld-link /export:asm_add  ->  pe_asm
 ```

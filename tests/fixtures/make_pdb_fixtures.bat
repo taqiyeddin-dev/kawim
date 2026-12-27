@@ -30,6 +30,12 @@ link /nologo /dll /debug /pdb:"%OUT%\pe_c_o2.pdb" /out:"%OUT%\pe_c_o2.dll" /node
 cl /nologo /c /Zi /GS- /GR- /O2 /EHsc- /Fo"%OUT%\pe_cpp_o2.obj" /Fd"%OUT%\pe_cpp_o2.pdb" "%FIXTURES%fixture_pe.cpp" || exit /b 1
 link /nologo /dll /debug /pdb:"%OUT%\pe_cpp_o2.pdb" /out:"%OUT%\pe_cpp_o2.dll" /nodefaultlib /noentry "%OUT%\pe_cpp_o2.obj" || exit /b 1
 
+cl /nologo /c /Zi /GS- /GR- /O2 /Fo"%OUT%\layout_pe.obj" /Fd"%OUT%\layout_pe.pdb" "%FIXTURES%fixture_layout_pe.c" || exit /b 1
+link /nologo /dll /debug /pdb:"%OUT%\layout_pe.pdb" /out:"%OUT%\layout_pe.dll" /nodefaultlib /noentry "%OUT%\layout_pe.obj" || exit /b 1
+
+cl /nologo /c /Zi /GS- /GR- /O2 /EHsc- /Fo"%OUT%\layout_pe_cpp.obj" /Fd"%OUT%\layout_pe_cpp.pdb" "%FIXTURES%fixture_layout_pe.cpp" || exit /b 1
+link /nologo /dll /debug /pdb:"%OUT%\layout_pe_cpp.pdb" /out:"%OUT%\layout_pe_cpp.dll" /nodefaultlib /noentry "%OUT%\layout_pe_cpp.obj" || exit /b 1
+
 del "%OUT%\*.obj" "%OUT%\*.lib" "%OUT%\*.exp" 2>nul
 echo MSVC PDB fixtures written to %OUT%
 endlocal
