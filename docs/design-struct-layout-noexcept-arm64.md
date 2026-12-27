@@ -1,6 +1,7 @@
 # Design: struct layout, noexcept, and ARM64 constants
 
-Status: **design only; nothing implemented or published.** Gate order
+Status: **layout+noexcept implemented locally as v0.5.0 (schema v3), not yet published; ARM64 constants designed only, not implemented.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null` (MSVC shapes unverified until Windows CI).
+Gate order
 as before: design → spike → implementation → publish only on explicit
 approval, merge only after Linux, Windows, and macOS CI each actually
 run and succeed.
@@ -529,3 +530,87 @@ have one clear story for contract consumers.
 - Virtual-base (`LF_VBCLASS`) offset semantics vs DWARF virtual
   inheritance equivalence on real MSVC hierarchies.
 - Contract size growth on a large library (layout spike gate).
+
+## Spike results (2026-12-27, layout + noexcept)
+
+Throwaway prototype in `~/workspace/kawim-spike-layout/` (readelf-based
+DWARF reachable-aggregate extractor + clang-cl PDB fixtures inspected
+via `llvm-pdbutil dump -types`); no kawim code changed, nothing
+published. **Gate verdict: pass with amendments** — gcc-vs-clang zero
+layout diffs holds, but the unresolved-rate gate as written fails on
+real libraries for a benign, measurable reason (below), so the gate
+and coverage model are amended, not waived silently.
+
+### Fixtures (gcc/clang, -O0/-O2, DWARF)
+
+C fixture (struct/union/nested/anonymous/typedef-anonymous/opaque/
+packed/aligned/bitfield): 9 reachable aggregates, **zero layout diffs
+gcc-vs-clang at both opt levels**. C++ fixture (inheritance, virtual
+functions, class access, virtual base): 6 reachable aggregates, zero
+diffs after one normalization amendment: virtual-base
+`DW_AT_data_member_location` is an expression whose vtable-offset
+constant is spelled `DW_OP_lit24` (gcc) vs `DW_OP_constu: 24`
+(clang); record `offset: null, virtual: true,
+vbase_vtable_offset: 24`, never the raw expression length. Bitfield
+normalization confirmed: `DW_AT_data_bit_offset 128` = byte offset
+16, bit offset 0. Inserted-field pair: member inserted at offset 4,
+size unchanged — layout diff detects what signature diff cannot.
+Appended-in-padding pair: extra member at offset 18 inside size 24 —
+compatible row applies. `demo::Leaf` initially emitted as
+declaration-only by both compilers until constructed in the TU:
+reachable-but-unresolved can be compiler emission choice, not only
+source opacity.
+
+### Real library (OpenSSL debug build, DWARF)
+
+libcrypto: 515 reachable aggregates from 5377 exported subprograms;
+88 unresolved (**17.1%**, gate was <5% — **failed as written**).
+libssl: 91 reachable, 38 unresolved (41.8%). Analysis: 77 of
+libcrypto's 88 are `stack_st_*` macro-opaque types, the rest named
+opaque handles (`ssl_st`, `ossl_*_st`, …); **unresolved by-value
+aggregates: 0 in both libraries** — every unresolved aggregate is
+pointer-only, i.e. opaque by API design. Amendment: coverage is
+reported split (resolved / unresolved-pointer-only /
+unresolved-by-value); the implementation gate is unresolved-by-value
+<5% (measured 0%), and unresolved-pointer-only is disclosed, not
+gated. Strict mode reclassifies resolved→unresolved; opaque in both
+contracts is no change. Contract size: current libcrypto contract
+3.2 MB; aggregates section ≈263 KB YAML (**≈8% growth**) — acceptable,
+no cap needed beyond existing hostile limits. Fingerprint pairing:
+17 collision groups covering 69 resolved aggregates (many ASN.1
+structs share `{int, ptr}` shape) — amendment: fingerprint rename
+pairing requires a **unique** candidate on both sides; ambiguous
+pairing reports removed+added (suspicious), never guesses. One
+anonymous-union same-fingerprint/different-member-names case confirms
+conflict detection must ignore member names.
+
+### PDB equivalence (clang-cl fixtures)
+
+C fixture layouts match DWARF except enumerated differences:
+bitfield allocation (MSVC `tag` at offset 20 vs Itanium 17, same
+size 24), anonymous nested members flattened into parent field list
+(`anon1`/`anon2` as direct members — DWARF keeps an anonymous
+aggregate member; normalization: flatten anonymous-aggregate members
+with absolute offsets on the DWARF side too), typedef-anonymous
+named by typedef (`AnonTd`), packed/aligned attributes absent
+without MSVC spellings (sizes 8/1 vs 5/16 — fixture artifact, not a
+format limit). C++: `demo::Base`/`Derived` definitions absent from
+PDB (forward-ref only, self-referential) despite defined methods —
+PDB unresolved rate will exceed DWARF on class hierarchies;
+virtual-base sizes differ (Leaf 32 PDB vs 24 DWARF, Mid 24 vs 16) as
+enumerated. `LF_VBCLASS`/`LF_IVBCLASS` present as designed.
+
+### noexcept census
+
+`DW_AT_thrown_types` occurrences: **0** across all fixtures,
+libcrypto (5377 subprograms), libssl (517), and system
+libstdc++/libm (stripped, no DWARF). No producer found locally;
+tri-state + coverage ships as designed, expected `0/N`. MSVC and
+Apple clang remain unverified (Windows/macOS CI spike), as designed.
+
+### Unverified remainder
+
+MSVC layout/noexcept record shapes, Apple clang Mach-O aggregates,
+virtual-base equivalence on real MSVC hierarchies, PDB unresolved
+rate on a real DLL (mbedTLS pair), `DW_AT_thrown_types` producers in
+the wild.
