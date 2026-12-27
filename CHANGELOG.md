@@ -3,9 +3,48 @@
 All notable changes to kawim are documented here. This project is an
 initial MVP, not the final product.
 
-## 0.4.0
+## 0.5.0
 
 Implemented locally; not yet published.
+
+- Struct/class/union **layout diffing** (contract schema v3):
+  aggregates reachable from exported signatures are recorded with
+  size, stated alignment, bases (offset/virtual), members (offset,
+  bitfield position/width, type, access), and virtual-function
+  slot order, from DWARF and PDB. Inserted/removed/reordered
+  fields and offset/type changes are breaking; a field appended
+  inside existing padding is compatible; an appended field that
+  grows the aggregate is breaking when used by value and
+  suspicious when only used through pointers (opacity unproven).
+  Member renames and unique-fingerprint aggregate renames are
+  compatible. Layout coverage is reported split into resolved /
+  unresolved-pointer-only / unresolved-by-value; a layout resolved
+  in the contract but absent or unresolved in the new binary is
+  suspicious by default and breaking under `--strict-signatures`.
+- **noexcept tri-state**: each signature records
+  `noexcept: true|false|null`. DWARF and PDB as produced by
+  gcc/clang/clang-cl do not encode noexcept (verified
+  empirically), so in practice this is `null` with coverage
+  reported as `noexcept recorded for 0/N` — kawim says it does not
+  know instead of implying "no change". Where a source does state
+  it (DWARF thrown-type entries record `false`), true→false is
+  breaking, known→unknown is suspicious (breaking under strict),
+  unknown→known is compatible.
+- Schema v3 extract; `verify` accepts schema v1–v3. Layout and
+  noexcept diffing is skipped for pre-v3 contracts and the report
+  says so; `--strict-signatures` against a pre-v3 contract is an
+  explicit error asking for a re-extract.
+- Validated on OpenSSL libcrypto (410 reachable aggregates, 335
+  resolved, 75 unresolved pointer-only, 0 unresolved by-value;
+  self-verify clean) and the mbedTLS Windows pair (150 aggregates,
+  145 resolved). MSVC layout shapes are regenerated and asserted
+  in Windows CI; Apple-clang Mach-O aggregates and real-MSVC
+  virtual-base equivalence remain unverified. ARM64 immediate
+  constants are still not extracted (separate release).
+
+## 0.4.0
+
+Published on GitHub Releases and crates.io.
 
 - PDB function signatures for PE binaries: `kawim extract`,
   `verify`, and `inspect --signatures` accept `--pdb <path>`, and a
