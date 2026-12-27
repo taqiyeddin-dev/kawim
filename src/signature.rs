@@ -6,7 +6,12 @@
 //! explicit `resolved` flag per type. Verify never infers resolution
 //! from the string: see `docs/design-dwarf-pdb-signatures.md`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+/// Signatures keyed by (symbol name, arch).
+pub(crate) type SignatureMap = BTreeMap<(String, Option<String>), Signature>;
 
 /// One function parameter in a signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +52,148 @@ pub struct Signature {
     /// null. DWARF rarely states it.
     #[serde(default)]
     pub calling_convention: Option<String>,
+    /// Exception specification when debug info states it (schema
+    /// v3): `true` = noexcept / throw(), `false` = may throw,
+    /// null = not recorded. Neither DWARF (gcc/clang) nor PDB
+    /// (clang-cl) records noexcept today (verified empirically, see
+    /// docs/design-struct-layout-noexcept-arm64.md), so null is the
+    /// common case and coverage reporting makes that visible.
+    #[serde(default)]
+    pub noexcept: Option<bool>,
+}
+
+/// One base class of an aggregate layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateBase {
+    /// Canonical aggregate name, e.g. `struct Base`.
+    pub name: String,
+    /// Byte offset within the derived aggregate; null for virtual
+    /// bases, whose offset is not a constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_base: bool,
+    /// Vtable offset of the virtual-base pointer slot, when the
+    /// debug info states it (DWARF expression constant / PDB
+    /// LF_VBCLASS field). Never the raw expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vbase_vtable_offset: Option<u64>,
+    /// "public" / "protected" / "private" when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+}
+
+/// One data member of an aggregate layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateMember {
+    pub name: String,
+    /// Resolved canonical type, used for comparison.
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub declared_type: String,
+    pub resolved: bool,
+    /// Byte offset of the member (of its allocation unit for
+    /// bitfields); null when debug info does not prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Bit offset within the allocation unit (bitfields only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_offset: Option<u64>,
+    /// Bit width (bitfields only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+}
+
+/// Layout of one aggregate reachable from exported signatures
+/// (schema v3). Keyed by canonical name, as rendered in signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aggregate {
+    /// Canonical name, e.g. `struct Point`, `class demo::Widget`
+    /// is *not* used: the name matches the signature rendering
+    /// (`struct Point`); containing-class names stay in signatures.
+    pub name: String,
+    /// "struct" | "class" | "union".
+    pub kind: String,
+    /// Byte size; null when forward-declared only / unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Only when debug info states it (DWARF DW_AT_alignment; PDB
+    /// has no alignment field). Never derived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<u64>,
+    /// True when reachable by value or reference anywhere; false
+    /// when only ever pointed to. Drives the appended-field rule.
+    #[serde(default)]
+    pub by_value: bool,
+    /// False: forward declaration, conflicting definitions, or a
+    /// hostile-input cap. Unresolved aggregates are never diffed
+    /// as if they were empty structs.
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<AggregateBase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<AggregateMember>,
+    /// Vtable slot names in order when completely known; `Some([])`
+    /// = known to have no vtable, null = incomplete/unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_functions: Option<Vec<String>>,
+}
+
+impl Aggregate {
+    /// Layout fingerprint for internal-tag rename pairing: size,
+    /// bases, and member offsets/types, ignoring member names,
+    /// access, alignment, and usage. Two aggregates with the same
+    /// fingerprint are layout-identical.
+    pub fn fingerprint(&self) -> String {
+        let mut out = format!("{}|{:?}|", self.kind, self.size);
+        for base in &self.bases {
+            out.push_str(&format!(
+                "B{}:{:?}:{}:{:?};",
+                base.name, base.offset, base.virtual_base, base.vbase_vtable_offset
+            ));
+        }
+        for member in &self.members {
+            out.push_str(&format!(
+                "M{:?}:{:?}:{:?}:{};",
+                member.offset, member.bit_offset, member.bit_size, member.ty
+            ));
+        }
+        out.push_str(&format!("V{:?}", self.virtual_functions));
+        out
+    }
+}
+
+/// Split layout coverage (spike amendment): unresolved aggregates
+/// are overwhelmingly opaque pointer-only handles by API design, so
+/// coverage is reported split and only unresolved-by-value is the
+/// alarming number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutCoverage {
+    pub aggregates: usize,
+    pub resolved: usize,
+    pub unresolved_pointer_only: usize,
+    pub unresolved_by_value: usize,
+}
+
+impl LayoutCoverage {
+    pub fn of(aggregates: &[Aggregate]) -> Self {
+        let mut coverage = LayoutCoverage {
+            aggregates: aggregates.len(),
+            ..Default::default()
+        };
+        for aggregate in aggregates {
+            if aggregate.resolved {
+                coverage.resolved += 1;
+            } else if aggregate.by_value {
+                coverage.unresolved_by_value += 1;
+            } else {
+                coverage.unresolved_pointer_only += 1;
+            }
+        }
+        coverage
+    }
 }
 
 impl Signature {
@@ -76,6 +223,20 @@ pub struct DebugInfoSummary {
     pub signatures: usize,
     /// Exported function groups total.
     pub functions: usize,
+    /// Signatures with a recorded noexcept value (schema v3).
+    /// Expected to read 0 on typical DWARF/PDB today; printing it
+    /// is the feature (see design doc).
+    #[serde(default)]
+    pub noexcept_known: usize,
+    /// Reachable aggregates recorded in the contract (schema v3).
+    #[serde(default)]
+    pub aggregates: usize,
+    #[serde(default)]
+    pub layouts_resolved: usize,
+    #[serde(default)]
+    pub layouts_unresolved_pointer_only: usize,
+    #[serde(default)]
+    pub layouts_unresolved_by_value: usize,
 }
 
 impl DebugInfoSummary {
@@ -85,6 +246,11 @@ impl DebugInfoSummary {
             origin: "none".to_string(),
             signatures: 0,
             functions,
+            noexcept_known: 0,
+            aggregates: 0,
+            layouts_resolved: 0,
+            layouts_unresolved_pointer_only: 0,
+            layouts_unresolved_by_value: 0,
         }
     }
 }

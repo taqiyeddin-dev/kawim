@@ -60,9 +60,9 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.4.0 (inspect + extract + verify + DWARF/PDB signatures + strict verify)
+## Status: v0.5.0 implemented locally, not yet published (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
 
-Published on GitHub Releases and crates.io (`cargo install kawim`).
+v0.4.0 is published on GitHub Releases and crates.io (`cargo install kawim`); v0.5.0 (struct layout diffing, noexcept tri-state, schema v3) is implemented locally and not yet published.
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
@@ -75,13 +75,15 @@ present — function signature extraction and ABI-level diffing. Deeper analysis
   GNU symbol versions on ELF. `--signatures` adds function
   signatures (DWARF on ELF/Mach-O, PDB on PE) and coverage.
 - `kawim extract <file>` writes a deterministic **YAML behavioral
-  contract** (schema v2): per symbol, its kind, binding, GNU
+  contract** (schema v3): per symbol, its kind, binding, GNU
   version, size, immediate constants from x86/x86-64 disassembly,
-  and its signature when debug info exists.
+  and its signature when debug info exists; plus layouts of
+  aggregates reachable from those signatures.
 - `kawim verify <new-file> --against <contract.yaml>` compares a newer
   binary against a contract and classifies every change as
-  **breaking**, **suspicious**, or **compatible**. Schema v1
-  contracts from v0.2.0 remain readable.
+  **breaking**, **suspicious**, or **compatible**. Schema v1/v2
+  contracts remain readable (layout/noexcept diffing is skipped
+  for them and the report says so).
 
 Signatures come from DWARF on ELF/Mach-O — embedded `.debug_*`,
 `__DWARF` sections / `.dSYM` bundles (auto-discovered next to the
@@ -107,11 +109,18 @@ strict-reclassified, not proven changes), and
 Strict mode against a contract with no signatures is an explicit
 error. Identical unresolved type text remains "no change" even in
 strict mode — a documented blind spot that avoids false positives
-on opaque types. Not implemented yet (see
-[PLAN.md](PLAN.md)): split DWARF `.dwp`/`.dwo`, struct
-layouts/sizes, and pre/postconditions. Signature diffing does not
-yet record `noexcept`, default arguments, or struct member layout —
-a change confined to those will not be reported as breaking.
+on opaque types. Struct/class/union layouts reachable from exported signatures are
+diffed (member offsets, bitfields, bases, vtable slot order):
+inserting a field is breaking even when the signature is unchanged,
+appending inside existing padding is compatible, and appending a
+field that grows the aggregate is breaking for by-value use and
+suspicious for pointer-only use. `noexcept` is recorded as a
+tri-state, but DWARF/PDB as produced by gcc/clang/clang-cl do not
+encode it, so coverage normally reads `noexcept recorded for 0/N`
+and a noexcept-only change is not detected — kawim reports that it
+does not know rather than implying no change. Not implemented yet
+(see [PLAN.md](PLAN.md)): split DWARF `.dwp`/`.dwo`, default
+arguments, and pre/postconditions.
 Constants are only extracted on x86/x86-64; other architectures
 record an empty list (signatures work on any architecture with
 DWARF/PDB debug info). kawim will not pretend otherwise.
@@ -191,15 +200,15 @@ the default version (`@@`) from compatibility versions (`@`). `arch` is
 set only for fat Mach-O binaries. Version-definition symbols (e.g. an ABS
 symbol named `GLIBC_2.10`) are reported with kind `version`.
 
-### extract: the contract (schema v2)
+### extract: the contract (schema v3)
 
 Contracts are deterministic — no timestamps, no absolute paths
 (basename only) — so they diff cleanly in git:
 
 ```yaml
-schema_version: 2
+schema_version: 3
 tool: kawim
-tool_version: 0.4.0
+tool_version: 0.5.0
 source:
   file: libz.so.1
   format: ELF
@@ -307,10 +316,11 @@ unsupported contract schema version).
    ABI-level signature diffing with coverage reporting. ✅ (v0.3.0)
 5. **PDB signatures** — PE debug info with exact GUID/age checking.
    ✅ (v0.4.0, published)
-6. **Split DWARF, struct layout diffing.**
-7. **Deeper analysis (optional)** — symbolic execution, guided
+6. **Struct layout diffing + noexcept tri-state** — schema v3. ✅ (v0.5.0, implemented locally, not yet published)
+7. **Split DWARF, ARM64 constants.**
+8. **Deeper analysis (optional)** — symbolic execution, guided
    fuzzing witnesses.
-8. **Distribution** — GitHub Releases, Homebrew, winget/Scoop, crates.io.
+9. **Distribution** — GitHub Releases, Homebrew, winget/Scoop, crates.io.
 
 See [PLAN.md](PLAN.md) for the full plan and [CHANGELOG.md](CHANGELOG.md)
 for release notes.

@@ -56,8 +56,9 @@ goblin; CI runs on Linux, Windows, and macOS.
   (iced-x86), mapped through ELF PT_LOAD segments, PE sections, and
   Mach-O segments. Non-x86/object/version symbols record no constants.
 - DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b);
-  PDB signatures in v0.4.0 (Phase 4d, published). Still open: split DWARF, struct sizes/layouts, and
-  constants for ARM64. Design:
+  PDB signatures in v0.4.0 (Phase 4d, published); struct layouts +
+  noexcept tri-state in v0.5.0 (Phase 4e, implemented locally, not
+  yet published). Still open: split DWARF and constants for ARM64. Design:
   [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
 ### Phase 4 — Verify & diff ✅ (v0.2.0)
@@ -122,7 +123,7 @@ goblin; CI runs on Linux, Windows, and macOS.
   CI runs. Design:
   [docs/design-pdb-signatures.md](docs/design-pdb-signatures.md).
 
-### Phase 4e — Struct layout, noexcept, ARM64 constants (designed, not implemented)
+### Phase 4e — Struct layout, noexcept, ARM64 constants (layout+noexcept implemented locally as v0.5.0, not yet published; ARM64 constants designed, not implemented)
 - Design: [docs/design-struct-layout-noexcept-arm64.md](docs/design-struct-layout-noexcept-arm64.md).
   User-confirmed gaps: struct field insertion, noexcept removal, and
   ARM64 constant changes currently verify as OK.
@@ -138,8 +139,10 @@ goblin; CI runs on Linux, Windows, and macOS.
   add/cmp/logical immediates, unrelocated literal pools; adrp
   address materialization excluded), spike-gated against
   llvm-objdump; no schema change.
-- Sequencing: v0.5.0 layout+noexcept (schema v3), then ARM64
-  constants separately. Gate order design → spike → implementation.
+- Sequencing: v0.5.0 layout+noexcept (schema v3) implemented
+  locally after design → spike → implementation; ARM64 constants
+  separately, not in v0.5.0. Publishing awaits explicit approval
+  and Linux/Windows/macOS CI.
 
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.

@@ -381,7 +381,7 @@ symbols:
 fn v2_contract_round_trip_and_determinism() {
     let contract = extract(&fixture("c_gcc_o2.so"), None).unwrap();
     let yaml = contract.to_yaml().unwrap();
-    assert!(yaml.contains("schema_version: 2"));
+    assert!(yaml.contains("schema_version: 3"));
     let parsed = parse_contract(&yaml).unwrap();
     assert_eq!(parsed, contract);
     assert_eq!(parsed.to_yaml().unwrap(), yaml, "byte-identical round trip");
@@ -626,7 +626,7 @@ fn strict_verify_cli_exit_codes_and_formats() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Result: FAILED (strict mode: 10 signature(s) unverifiable)"),
+        stdout.contains("Result: FAILED (strict mode: 11 change(s) unverifiable)"),
         "{stdout}"
     );
     let out = verify(&["--strict-signatures", "--format", "markdown"]);
@@ -636,8 +636,8 @@ fn strict_verify_cli_exit_codes_and_formats() {
     assert_eq!(out.status.code(), Some(2));
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["strict_signatures"], true);
-    assert_eq!(value["summary"]["breaking"], 10);
-    assert_eq!(value["summary"]["strict_reclassified"], 10);
+    assert_eq!(value["summary"]["breaking"], 11);
+    assert_eq!(value["summary"]["strict_reclassified"], 11);
     assert_eq!(value["changes"][0]["strict_reclassified"], true);
 
     // Strict with debug info supplied passes.
@@ -706,7 +706,7 @@ fn strict_verify_cli_exit_codes_and_formats() {
         .unwrap();
     assert_ne!(out.status.code(), Some(1));
 
-    // Schema v2 with zero signatures + strict: exit 1.
+    // Schema v3 with zero signatures + strict: exit 1.
     let stripped_contract = dir.join("stripped.contract.yaml");
     let out = Command::new(exe)
         .arg("extract")

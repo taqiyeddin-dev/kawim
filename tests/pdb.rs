@@ -486,7 +486,8 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
     // Default: unverifiable signatures are suspicious, exit-0 class.
     let report = compare_contracts(&with_pdb, &without_pdb);
     assert!(!report.has_breaking(), "{report:?}");
-    assert_eq!(report.summary.suspicious, 10, "{report:?}");
+    // 10 signatures + 1 layout (struct Point) unverifiable.
+    assert_eq!(report.summary.suspicious, 11, "{report:?}");
 
     // Strict: reclassified to breaking.
     let report = compare_contracts_with_options(
@@ -498,7 +499,7 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
         },
     );
     assert!(report.has_breaking(), "{report:?}");
-    assert_eq!(report.summary.breaking, 10, "{report:?}");
+    assert_eq!(report.summary.breaking, 11, "{report:?}");
 
     // Coverage gate boundaries on PE: 0/10 fails 1..=100, passes 0;
     // 10/10 passes 100.

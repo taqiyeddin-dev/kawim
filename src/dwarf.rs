@@ -11,6 +11,7 @@
 //! Malformed debug info produces clean errors or unresolved types,
 //! never panics. Work is bounded by explicit caps.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,10 +22,13 @@ use gimli::{
 };
 
 use crate::signature::{
-    collapse_whitespace, normalize_base_type, Parameter, Quals, Signature, TypeExpr,
+    collapse_whitespace, normalize_base_type, Aggregate, AggregateBase, AggregateMember, Parameter,
+    Quals, Signature, SignatureMap, TypeExpr,
 };
 
 type R<'a> = EndianSlice<'a, RunTimeEndian>;
+/// Reachable aggregate: (canonical name, DIE, used-by-value).
+type AggregateRef = (String, (usize, UnitOffset), bool);
 /// (tag, name) ancestor chain from CU root to a DIE's parent.
 type Ancestors = Vec<(gimli::DwTag, Option<String>)>;
 
@@ -34,6 +38,8 @@ const MAX_PARAMETERS: usize = 1024;
 const MAX_TYPE_DEPTH: usize = 64;
 const MAX_DIE_DEPTH: usize = 256;
 const MAX_DEBUG_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_AGGREGATES: usize = 100_000;
+const MAX_MEMBERS: usize = 100_000;
 
 /// An exported symbol to match signatures against.
 #[derive(Debug, Clone)]
@@ -57,7 +63,9 @@ impl ExportRef {
 
 /// Signatures keyed by `(name, arch)` symbol-group identity.
 pub struct DwarfOutcome {
-    pub signatures: BTreeMap<(String, Option<String>), Signature>,
+    pub signatures: SignatureMap,
+    /// Layouts of aggregates reachable from matched signatures.
+    pub aggregates: Vec<Aggregate>,
     /// "embedded", "external-file", or "dsym".
     pub origin: String,
 }
@@ -125,6 +133,7 @@ fn parse_slices(
     origin: &str,
 ) -> Result<DwarfOutcome> {
     let mut signatures = BTreeMap::new();
+    let mut aggregates: BTreeMap<String, Aggregate> = BTreeMap::new();
     for slice in &slices {
         if !slice.has_debug_info() {
             continue;
@@ -137,14 +146,18 @@ fn parse_slices(
                 _ => true,
             })
             .collect();
-        let matched = parse_slice(slice, &slice_exports)
+        let (matched, slice_aggregates) = parse_slice(slice, &slice_exports)
             .with_context(|| format!("cannot parse DWARF debug info ({origin})"))?;
         for (key, sig) in matched {
             signatures.entry(key).or_insert(sig);
         }
+        for aggregate in slice_aggregates {
+            merge_aggregate(&mut aggregates, aggregate);
+        }
     }
     Ok(DwarfOutcome {
         signatures,
+        aggregates: aggregates.into_values().collect(),
         origin: origin.to_string(),
     })
 }
@@ -444,6 +457,9 @@ struct RawSig {
     /// False for assembly subprograms (unspecified return, no params).
     usable: bool,
     signature: Signature,
+    /// Aggregates reachable from this signature: (canonical name,
+    /// DIE, by_value usage).
+    aggregates: Vec<AggregateRef>,
 }
 
 struct Ctx<'a> {
@@ -454,6 +470,23 @@ struct Ctx<'a> {
     /// Parent DIE of each DIE, for reconstructing ancestors of
     /// specification/abstract_origin targets (class determination).
     parents: HashMap<(usize, UnitOffset), (usize, UnitOffset)>,
+    /// Aggregate reachability collector, drained per signature /
+    /// per layout extraction. Interior mutability because type
+    /// rendering is otherwise read-only.
+    collect: RefCell<Vec<AggregateRef>>,
+    /// Suppress recording anonymous aggregates (anonymous-member
+    /// flattening normalization, spike amendment).
+    suppress_anon: Cell<bool>,
+    /// Default member access for the aggregate being extracted
+    /// ("public" struct/union, "private" class) when DWARF omits
+    /// DW_AT_accessibility for the default.
+    default_access: RefCell<Option<String>>,
+    little_endian: bool,
+    /// All aggregate DIEs by canonical name: definition and
+    /// declaration DIEs split members/methods between them
+    /// (vtable slots live on the declaration), so layout
+    /// extraction merges same-name DIEs.
+    aggregate_dies: HashMap<String, Vec<(usize, UnitOffset)>>,
 }
 
 fn av<'a>(
@@ -539,12 +572,13 @@ impl<'a> Ctx<'a> {
         offset: UnitOffset,
         depth: usize,
         visiting: &mut Vec<(usize, UnitOffset)>,
+        by_value: bool,
     ) -> Rendered {
         if depth > MAX_TYPE_DEPTH || visiting.contains(&(unit_idx, offset)) {
             return Rendered::unknown("unknown");
         }
         visiting.push((unit_idx, offset));
-        let result = self.render_type_inner(unit_idx, offset, depth, visiting);
+        let result = self.render_type_inner(unit_idx, offset, depth, visiting, by_value);
         visiting.pop();
         result
     }
@@ -555,10 +589,11 @@ impl<'a> Ctx<'a> {
         v: &Option<AttributeValue<R<'a>>>,
         depth: usize,
         visiting: &mut Vec<(usize, UnitOffset)>,
+        by_value: bool,
     ) -> Option<Rendered> {
         let v = v.as_ref()?;
         let (ui, uo) = self.resolve_ref(unit_idx, v)?;
-        Some(self.render_type(ui, uo, depth, visiting))
+        Some(self.render_type(ui, uo, depth, visiting, by_value))
     }
 
     fn render_type_inner(
@@ -567,6 +602,7 @@ impl<'a> Ctx<'a> {
         offset: UnitOffset,
         depth: usize,
         visiting: &mut Vec<(usize, UnitOffset)>,
+        by_value: bool,
     ) -> Rendered {
         let (tag, name_v, type_v, byte_size_v, containing_v, import_v) = {
             let Ok(entry) = self.units[unit_idx].entry(offset) else {
@@ -583,7 +619,7 @@ impl<'a> Ctx<'a> {
         };
         let name = name_v.and_then(|v| self.attr_string(unit_idx, &v));
         let inner = |ctx: &Self, visiting: &mut Vec<(usize, UnitOffset)>| {
-            ctx.render_ref(unit_idx, &type_v, depth + 1, visiting)
+            ctx.render_ref(unit_idx, &type_v, depth + 1, visiting, by_value)
         };
 
         match tag {
@@ -615,30 +651,36 @@ impl<'a> Ctx<'a> {
                     },
                 }
             }
-            gimli::DW_TAG_pointer_type => match inner(self, visiting) {
-                Some(r) => Rendered {
-                    canonical: TypeExpr::Pointer(Box::new(r.canonical), Quals::default()),
-                    declared: TypeExpr::Pointer(Box::new(r.declared), Quals::default()),
-                    resolved: r.resolved,
-                },
-                None => Rendered::named("void*", "void*"),
-            },
-            gimli::DW_TAG_reference_type => match inner(self, visiting) {
-                Some(r) => Rendered {
-                    canonical: TypeExpr::Reference(Box::new(r.canonical)),
-                    declared: TypeExpr::Reference(Box::new(r.declared)),
-                    resolved: r.resolved,
-                },
-                None => Rendered::unknown("unknown"),
-            },
-            gimli::DW_TAG_rvalue_reference_type => match inner(self, visiting) {
-                Some(r) => Rendered {
-                    canonical: TypeExpr::RValueReference(Box::new(r.canonical)),
-                    declared: TypeExpr::RValueReference(Box::new(r.declared)),
-                    resolved: r.resolved,
-                },
-                None => Rendered::unknown("unknown"),
-            },
+            gimli::DW_TAG_pointer_type => {
+                match self.render_ref(unit_idx, &type_v, depth + 1, visiting, false) {
+                    Some(r) => Rendered {
+                        canonical: TypeExpr::Pointer(Box::new(r.canonical), Quals::default()),
+                        declared: TypeExpr::Pointer(Box::new(r.declared), Quals::default()),
+                        resolved: r.resolved,
+                    },
+                    None => Rendered::named("void*", "void*"),
+                }
+            }
+            gimli::DW_TAG_reference_type => {
+                match self.render_ref(unit_idx, &type_v, depth + 1, visiting, true) {
+                    Some(r) => Rendered {
+                        canonical: TypeExpr::Reference(Box::new(r.canonical)),
+                        declared: TypeExpr::Reference(Box::new(r.declared)),
+                        resolved: r.resolved,
+                    },
+                    None => Rendered::unknown("unknown"),
+                }
+            }
+            gimli::DW_TAG_rvalue_reference_type => {
+                match self.render_ref(unit_idx, &type_v, depth + 1, visiting, true) {
+                    Some(r) => Rendered {
+                        canonical: TypeExpr::RValueReference(Box::new(r.canonical)),
+                        declared: TypeExpr::RValueReference(Box::new(r.declared)),
+                        resolved: r.resolved,
+                    },
+                    None => Rendered::unknown("unknown"),
+                }
+            }
             gimli::DW_TAG_const_type
             | gimli::DW_TAG_volatile_type
             | gimli::DW_TAG_restrict_type => {
@@ -685,6 +727,20 @@ impl<'a> Ctx<'a> {
                     gimli::DW_TAG_enumeration_type => "enum",
                     _ => "interface",
                 };
+                if tag != gimli::DW_TAG_enumeration_type && tag != gimli::DW_TAG_interface_type {
+                    let canonical = match &name {
+                        Some(n) => format!("{kw} {}", collapse_whitespace(n)),
+                        None => match byte_size_v.and_then(|v| v.udata_value()) {
+                            Some(size) => format!("{kw} <anonymous, {size} bytes>"),
+                            None => format!("{kw} <anonymous>"),
+                        },
+                    };
+                    if name.is_some() || !self.suppress_anon.get() {
+                        self.collect
+                            .borrow_mut()
+                            .push((canonical, (unit_idx, offset), by_value));
+                    }
+                }
                 match name {
                     Some(n) => {
                         let mut text = format!("{kw} {}", collapse_whitespace(&n));
@@ -781,7 +837,7 @@ impl<'a> Ctx<'a> {
                             if artificial {
                                 continue;
                             }
-                            match self.render_ref(unit_idx, &ptype_v, depth + 1, visiting) {
+                            match self.render_ref(unit_idx, &ptype_v, depth + 1, visiting, true) {
                                 Some(r) => {
                                     resolved &= r.resolved;
                                     params_c.push(r.canonical);
@@ -814,7 +870,7 @@ impl<'a> Ctx<'a> {
             }
             gimli::DW_TAG_ptr_to_member_type => {
                 let member = inner(self, visiting);
-                let class = self.render_ref(unit_idx, &containing_v, depth + 1, visiting);
+                let class = self.render_ref(unit_idx, &containing_v, depth + 1, visiting, false);
                 match (member, class) {
                     (Some(m), Some(c)) => Rendered {
                         canonical: TypeExpr::Named(format!(
@@ -833,7 +889,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             gimli::DW_TAG_imported_declaration => {
-                match self.render_ref(unit_idx, &import_v, depth + 1, visiting) {
+                match self.render_ref(unit_idx, &import_v, depth + 1, visiting, by_value) {
                     Some(r) => r,
                     None => Rendered::unknown(name.as_deref().unwrap_or("unknown")),
                 }
@@ -936,6 +992,9 @@ impl<'a> Ctx<'a> {
         ancestors: &Ancestors,
         depth: usize,
     ) -> RawSig {
+        if depth == 0 {
+            self.collect.borrow_mut().clear();
+        }
         let (
             name_v,
             linkage_v,
@@ -1023,7 +1082,7 @@ impl<'a> Ctx<'a> {
 
         let mut visiting = Vec::new();
         let (return_type, return_declared_type, return_type_resolved, have_ret) =
-            match self.render_ref(unit_idx, &type_v, 0, &mut visiting) {
+            match self.render_ref(unit_idx, &type_v, 0, &mut visiting, true) {
                 Some(r) => (r.canonical.render(), r.declared.render(), r.resolved, true),
                 None => ("void".to_string(), "void".to_string(), true, false),
             };
@@ -1045,7 +1104,7 @@ impl<'a> Ctx<'a> {
                         .unwrap_or_default();
                     let mut visiting = Vec::new();
                     let rendered = self
-                        .render_ref(unit_idx, &ptype_v, 0, &mut visiting)
+                        .render_ref(unit_idx, &ptype_v, 0, &mut visiting, true)
                         .unwrap_or_else(|| Rendered::unknown("unknown"));
                     parameters.push(Parameter {
                         name: pname,
@@ -1059,6 +1118,19 @@ impl<'a> Ctx<'a> {
             }
         }
 
+        // noexcept: DW_TAG_thrown_type children state the function
+        // may throw the listed types (false). There is no standard
+        // DW_AT_thrown_types attribute and no empty-spec encoding,
+        // so absence is null, never guessed true (design amendment).
+        let noexcept = if self
+            .children_of(unit_idx, offset)
+            .iter()
+            .any(|(tag, _)| *tag == gimli::DW_TAG_thrown_type)
+        {
+            Some(false)
+        } else {
+            None
+        };
         let mut raw = RawSig {
             name,
             linkage,
@@ -1077,7 +1149,9 @@ impl<'a> Ctx<'a> {
                 parameters,
                 variadic,
                 calling_convention: None,
+                noexcept,
             },
+            aggregates: Vec::new(),
         };
         raw.signature.class = raw.class.clone();
 
@@ -1137,9 +1211,16 @@ impl<'a> Ctx<'a> {
                 if raw.low_pcs.is_empty() {
                     raw.low_pcs = base.low_pcs;
                 }
+                if raw.signature.noexcept.is_none() {
+                    raw.signature.noexcept = base.signature.noexcept;
+                }
+                raw.aggregates.extend(base.aggregates);
             }
         }
 
+        if depth == 0 {
+            raw.aggregates.extend(self.collect.borrow_mut().drain(..));
+        }
         // Assembly subprograms: unspecified return type, no
         // parameters. Not a signature.
         if raw.signature.return_type == "unknown"
@@ -1159,6 +1240,7 @@ impl<'a> Ctx<'a> {
         ancestors: &mut Ancestors,
         subprograms: &mut Vec<(usize, UnitOffset, Ancestors)>,
         parents: &mut HashMap<(usize, UnitOffset), (usize, UnitOffset)>,
+        aggregate_dies: &mut HashMap<String, Vec<(usize, UnitOffset)>>,
     ) -> Result<()> {
         if ancestors.len() > MAX_DIE_DEPTH {
             return Ok(());
@@ -1174,10 +1256,33 @@ impl<'a> Ctx<'a> {
             subprograms.push((unit_idx, offset, ancestors.clone()));
         }
         let name = name_v.and_then(|v| self.attr_string(unit_idx, &v));
+        if matches!(
+            tag,
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
+        ) {
+            if let Some(n) = &name {
+                let kw = match tag {
+                    gimli::DW_TAG_structure_type => "struct",
+                    gimli::DW_TAG_class_type => "class",
+                    _ => "union",
+                };
+                aggregate_dies
+                    .entry(format!("{kw} {}", collapse_whitespace(n)))
+                    .or_default()
+                    .push((unit_idx, offset));
+            }
+        }
         ancestors.push((tag, name));
         for (_, coff) in self.children_of(unit_idx, offset) {
             parents.insert((unit_idx, coff), (unit_idx, offset));
-            self.walk(unit_idx, coff, ancestors, subprograms, parents)?;
+            self.walk(
+                unit_idx,
+                coff,
+                ancestors,
+                subprograms,
+                parents,
+                aggregate_dies,
+            )?;
         }
         ancestors.pop();
         Ok(())
@@ -1223,7 +1328,7 @@ fn apply_qualifier(r: Rendered, qual: Quals) -> Rendered {
 fn parse_slice(
     slice: &SliceSource,
     exports: &[&ExportRef],
-) -> Result<BTreeMap<(String, Option<String>), Signature>> {
+) -> Result<(SignatureMap, Vec<Aggregate>)> {
     let endian = if slice.little_endian {
         RunTimeEndian::Little
     } else {
@@ -1301,9 +1406,15 @@ fn parse_slice(
         units,
         unit_language_is_c,
         parents: HashMap::new(),
+        collect: RefCell::new(Vec::new()),
+        suppress_anon: Cell::new(false),
+        default_access: RefCell::new(None),
+        little_endian: slice.little_endian,
+        aggregate_dies: HashMap::new(),
     };
     let mut subprograms = Vec::new();
     let mut parents = HashMap::new();
+    let mut aggregate_dies = HashMap::new();
     for ui in 0..ctx.units.len() {
         let root_offset = {
             let mut off = None;
@@ -1316,10 +1427,18 @@ fn parse_slice(
         };
         if let Some(off) = root_offset {
             let mut ancestors = Vec::new();
-            ctx.walk(ui, off, &mut ancestors, &mut subprograms, &mut parents)?;
+            ctx.walk(
+                ui,
+                off,
+                &mut ancestors,
+                &mut subprograms,
+                &mut parents,
+                &mut aggregate_dies,
+            )?;
         }
     }
     ctx.parents = parents;
+    ctx.aggregate_dies = aggregate_dies;
     let raw_sigs: Vec<RawSig> = subprograms
         .iter()
         .map(|(ui, off, ancestors)| ctx.extract_sig(*ui, *off, ancestors, 0))
@@ -1364,7 +1483,8 @@ fn parse_slice(
         }
     }
 
-    let mut out: BTreeMap<(String, Option<String>), Signature> = BTreeMap::new();
+    let mut out: SignatureMap = BTreeMap::new();
+    let mut reachable: Vec<AggregateRef> = Vec::new();
     for export in exports {
         if !export.is_function_like() {
             continue;
@@ -1409,8 +1529,605 @@ fn parse_slice(
         if let Some((raw, how)) = matched {
             let mut sig = raw.signature.clone();
             sig.matched_by = how.to_string();
+            reachable.extend(raw.aggregates.iter().cloned());
             out.insert(key, sig);
         }
     }
-    Ok(out)
+    // Containing class of matched member functions is reachable
+    // (pointer-only usage: `this` is a pointer).
+    for (ui, off, _ancestors) in &subprograms {
+        let mut current = (*ui, *off);
+        let mut guard = 0;
+        while let Some(parent) = ctx.parents.get(&current) {
+            guard += 1;
+            if guard > MAX_DIE_DEPTH {
+                break;
+            }
+            let (tag, name) = ctx.units[parent.0]
+                .entry(parent.1)
+                .map(|e| {
+                    (
+                        e.tag(),
+                        av(&e, gimli::DW_AT_name).and_then(|v| ctx.attr_string(parent.0, &v)),
+                    )
+                })
+                .unwrap_or((gimli::DW_TAG_null, None));
+            if matches!(tag, gimli::DW_TAG_class_type | gimli::DW_TAG_structure_type) {
+                if let Some(name) = name {
+                    let kw = if tag == gimli::DW_TAG_class_type {
+                        "class"
+                    } else {
+                        "struct"
+                    };
+                    // Only when some matched signature names this
+                    // class (avoid collecting every class in the CU).
+                    let qualified = out.values().any(|sig| {
+                        sig.class
+                            .as_deref()
+                            .map(|c| c == name || c.ends_with(&format!("::{name}")))
+                            .unwrap_or(false)
+                    });
+                    if qualified {
+                        reachable.push((
+                            format!("{kw} {}", collapse_whitespace(&name)),
+                            *parent,
+                            false,
+                        ));
+                    }
+                }
+                break;
+            }
+            current = *parent;
+        }
+    }
+    let aggregates = ctx.extract_aggregates(reachable);
+    Ok((out, aggregates))
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate layout extraction (v0.5, schema v3)
+// ---------------------------------------------------------------------------
+
+/// Merge one aggregate into a name-keyed map: identical layouts
+/// merge, conflicting resolved layouts mark the aggregate
+/// unresolved (picking one would be guessing), by_value is ORed.
+pub(crate) fn merge_aggregate(map: &mut BTreeMap<String, Aggregate>, aggregate: Aggregate) {
+    match map.get_mut(&aggregate.name) {
+        None => {
+            map.insert(aggregate.name.clone(), aggregate);
+        }
+        Some(existing) => {
+            existing.by_value |= aggregate.by_value;
+            if existing.resolved && aggregate.resolved {
+                let same = existing.kind == aggregate.kind
+                    && existing.size == aggregate.size
+                    && existing.bases == aggregate.bases
+                    && existing.members == aggregate.members
+                    && existing.virtual_functions == aggregate.virtual_functions;
+                if !same {
+                    existing.resolved = false;
+                    existing.size = None;
+                    existing.alignment = None;
+                    existing.bases.clear();
+                    existing.members.clear();
+                    existing.virtual_functions = None;
+                } else if existing.alignment.is_none() {
+                    existing.alignment = aggregate.alignment;
+                }
+            } else if aggregate.resolved && !existing.resolved {
+                let by_value = existing.by_value;
+                *existing = aggregate;
+                existing.by_value = by_value;
+            }
+        }
+    }
+}
+
+/// Integer attribute across DW_FORM_data1/2/4/8/udata/sdata:
+/// gimli's udata_value() only covers DW_FORM_udata, but
+/// virtuality/accessibility are typically data1.
+fn attr_u64(v: &Option<gimli::AttributeValue<R>>) -> Option<u64> {
+    match v {
+        Some(gimli::AttributeValue::Udata(x)) => Some(*x),
+        Some(gimli::AttributeValue::Data1(x)) => Some(*x as u64),
+        Some(gimli::AttributeValue::Data2(x)) => Some(*x as u64),
+        Some(gimli::AttributeValue::Data4(x)) => Some(*x as u64),
+        Some(gimli::AttributeValue::Data8(x)) => Some(*x),
+        Some(gimli::AttributeValue::Sdata(x)) => u64::try_from(*x).ok(),
+        Some(gimli::AttributeValue::Virtuality(x)) => Some(x.0 as u64),
+        Some(gimli::AttributeValue::Accessibility(x)) => Some(x.0 as u64),
+        _ => None,
+    }
+}
+
+fn access_name(value: Option<u64>) -> Option<String> {
+    match value {
+        Some(1) => Some("public".to_string()),
+        Some(2) => Some("protected".to_string()),
+        Some(3) => Some("private".to_string()),
+        _ => None,
+    }
+}
+
+/// Constant from a DWARF location attribute: plain constant, or an
+/// expression of the forms compilers emit for member offsets
+/// (`DW_OP_plus_uconst n`, `DW_OP_lit<n>`, `DW_OP_constu n`).
+/// Anything else (deref chains etc.) is not a constant offset.
+fn location_constant(v: &Option<AttributeValue<R<'_>>>) -> Option<u64> {
+    match v {
+        Some(AttributeValue::Udata(n)) => Some(*n),
+        Some(AttributeValue::Sdata(n)) => u64::try_from(*n).ok(),
+        Some(AttributeValue::Exprloc(expr)) => expr_constant(&expr.0),
+        _ => None,
+    }
+}
+
+fn expr_constant(bytes: &[u8]) -> Option<u64> {
+    match bytes.first()? {
+        // DW_OP_plus_uconst
+        0x23 => read_uleb(&bytes[1..]),
+        // DW_OP_lit0..lit31
+        op @ 0x30..=0x4f => Some(u64::from(op - 0x30)),
+        // DW_OP_constu
+        0x10 => read_uleb(&bytes[1..]),
+        // DW_OP_const1u / const2u / const4u / const8u
+        0x08 => bytes.get(1).map(|b| u64::from(*b)),
+        _ => None,
+    }
+}
+
+fn read_uleb(bytes: &[u8]) -> Option<u64> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    for &byte in bytes.iter().take(10) {
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Vtable-offset constant inside a virtual-base location expression
+/// (spike: gcc `DW_OP_lit24` vs clang `DW_OP_constu: 24` inside a
+/// deref chain). Records the constant, never the raw expression.
+fn expr_vbase_offset(bytes: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x23 | 0x10 => {
+                // plus_uconst / constu: first such constant wins.
+                if let Some(n) = read_uleb(&bytes[i + 1..]) {
+                    return Some(n);
+                }
+                i += 1;
+            }
+            op @ 0x30..=0x4f => return Some(u64::from(op - 0x30)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+impl<'a> Ctx<'a> {
+    fn children_capped(
+        &self,
+        unit_idx: usize,
+        offset: UnitOffset,
+        cap: usize,
+    ) -> Vec<(gimli::DwTag, UnitOffset)> {
+        let mut out = Vec::new();
+        if let Ok(mut tree) = self.units[unit_idx].entries_tree(Some(offset)) {
+            if let Ok(root) = tree.root() {
+                let mut children = root.children();
+                while let Ok(Some(child)) = children.next() {
+                    out.push((child.entry().tag(), child.entry().offset()));
+                    if out.len() > cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Extract layouts for reachable aggregates, transitively
+    /// following member/base types. Bounded by MAX_AGGREGATES;
+    /// hitting the cap marks remaining aggregates unresolved,
+    /// never silently truncates.
+    fn extract_aggregates(&self, reachable: Vec<AggregateRef>) -> Vec<Aggregate> {
+        let mut by_name: BTreeMap<String, Aggregate> = BTreeMap::new();
+        let mut queue: Vec<AggregateRef> = reachable;
+        let mut seen_dies: std::collections::HashSet<(usize, UnitOffset)> =
+            std::collections::HashSet::new();
+        // The same aggregate is defined in many CUs; extracting
+        // every copy is quadratic on real libraries. Extract at
+        // most a few copies per name (enough to detect conflicting
+        // definitions), then only merge usage flags.
+        let mut extracted_per_name: HashMap<String, usize> = HashMap::new();
+        while let Some((name, die, by_value)) = queue.pop() {
+            if by_name.len() >= MAX_AGGREGATES && !by_name.contains_key(&name) {
+                merge_aggregate(
+                    &mut by_name,
+                    Aggregate {
+                        name: name.clone(),
+                        kind: name.split(' ').next().unwrap_or("struct").to_string(),
+                        size: None,
+                        alignment: None,
+                        by_value,
+                        resolved: false,
+                        bases: Vec::new(),
+                        members: Vec::new(),
+                        virtual_functions: None,
+                    },
+                );
+                continue;
+            }
+            if !seen_dies.insert(die) {
+                if let Some(existing) = by_name.get_mut(&name) {
+                    existing.by_value |= by_value;
+                }
+                continue;
+            }
+            let count = extracted_per_name.entry(name.clone()).or_insert(0);
+            // Cap only once resolved: declaration-only copies must
+            // not block finding the definition in another CU.
+            if *count >= 4 && by_name.get(&name).is_some_and(|a| a.resolved) {
+                if let Some(existing) = by_name.get_mut(&name) {
+                    existing.by_value |= by_value;
+                }
+                continue;
+            }
+            *count += 1;
+            self.collect.borrow_mut().clear();
+            let mut aggregate = self.extract_layout(&name, die);
+            aggregate.by_value = by_value;
+            merge_aggregate(&mut by_name, aggregate);
+            for nested in self.collect.borrow_mut().drain(..) {
+                queue.push(nested);
+            }
+        }
+        let mut out: Vec<Aggregate> = by_name.into_values().collect();
+        out.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+        out
+    }
+
+    fn extract_layout(&self, name: &str, die: (usize, UnitOffset)) -> Aggregate {
+        let (unit_idx, offset) = die;
+        let unresolved = |kind: &str| Aggregate {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            size: None,
+            alignment: None,
+            by_value: false,
+            resolved: false,
+            bases: Vec::new(),
+            members: Vec::new(),
+            virtual_functions: None,
+        };
+        // Follow specification to the definition DIE when present.
+        let (unit_idx, offset) = self.follow_specification(unit_idx, offset);
+        let Ok(entry) = self.units[unit_idx].entry(offset) else {
+            return unresolved("struct");
+        };
+        let kind = match entry.tag() {
+            gimli::DW_TAG_structure_type => "struct",
+            gimli::DW_TAG_class_type => "class",
+            gimli::DW_TAG_union_type => "union",
+            _ => return unresolved("struct"),
+        };
+        let declaration = flag_value(&av(&entry, gimli::DW_AT_declaration));
+        let size = attr_u64(&av(&entry, gimli::DW_AT_byte_size));
+        let alignment = attr_u64(&av(&entry, gimli::DW_AT_alignment));
+        if declaration || size.is_none() {
+            return unresolved(kind);
+        }
+
+        *self.default_access.borrow_mut() =
+            Some(if kind == "class" { "private" } else { "public" }.to_string());
+        let mut bases = Vec::new();
+        let mut members = Vec::new();
+        let mut vtable_slots: Vec<(u64, String)> = Vec::new();
+        let mut vtable_incomplete = false;
+        let mut has_virtual = false;
+        // Merge children from every same-name DIE (declaration DIEs
+        // carry virtual methods/vtable slots; definition DIEs carry
+        // members). Dedup below by name+offset.
+        let mut candidate_dies: Vec<(usize, UnitOffset)> = vec![(unit_idx, offset)];
+        if let Some(dies) = self.aggregate_dies.get(name) {
+            // Prefer definition DIEs (with byte size) over
+            // declaration-only copies.
+            let mut sorted: Vec<(usize, UnitOffset)> = dies.clone();
+            sorted.sort_by_key(|(ui, off)| {
+                let has_size = self.units[*ui]
+                    .entry(*off)
+                    .ok()
+                    .and_then(|e| attr_u64(&av(&e, gimli::DW_AT_byte_size)))
+                    .is_some();
+                !has_size
+            });
+            for die in sorted.iter().take(4) {
+                if !candidate_dies.contains(die) {
+                    candidate_dies.push(*die);
+                }
+            }
+        }
+        for (unit_idx, offset) in candidate_dies {
+            for (ctag, coff) in self.children_capped(unit_idx, offset, MAX_MEMBERS) {
+                match ctag {
+                    gimli::DW_TAG_member => {
+                        self.extract_member(unit_idx, coff, 0, &mut members);
+                    }
+                    gimli::DW_TAG_inheritance => {
+                        if let Some(base) = self.extract_base(unit_idx, coff) {
+                            bases.push(base);
+                        }
+                    }
+                    gimli::DW_TAG_subprogram => {
+                        let Ok(centry) = self.units[unit_idx].entry(coff) else {
+                            continue;
+                        };
+                        let virtuality = attr_u64(&av(&centry, gimli::DW_AT_virtuality));
+                        if virtuality.unwrap_or(0) != 0 {
+                            has_virtual = true;
+                            let slot =
+                                location_constant(&av(&centry, gimli::DW_AT_vtable_elem_location));
+                            let mname = av(&centry, gimli::DW_AT_name)
+                                .and_then(|v| self.attr_string(unit_idx, &v))
+                                .unwrap_or_default();
+                            match slot {
+                                Some(slot) => vtable_slots.push((slot, mname)),
+                                // gcc omits DW_AT_vtable_elem_location
+                                // for virtual destructors (clang records
+                                // it); inferred below from known slots.
+                                None if mname.starts_with('~') => {
+                                    vtable_slots.push((u64::MAX, mname))
+                                }
+                                None => vtable_incomplete = true,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if members.len() > MAX_MEMBERS {
+                    return unresolved(kind);
+                }
+            }
+        }
+        members.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then(a.offset.cmp(&b.offset))
+                .then(a.ty.cmp(&b.ty))
+        });
+        members.dedup_by(|a, b| a.name == b.name && a.offset == b.offset && a.ty == b.ty);
+        bases.sort_by(|a, b| a.name.cmp(&b.name).then(a.offset.cmp(&b.offset)));
+        bases.dedup();
+        if kind == "union" {
+            for member in &mut members {
+                if member.offset.is_none() {
+                    member.offset = Some(0);
+                }
+            }
+        }
+        members.sort_by(|a, b| {
+            a.offset
+                .cmp(&b.offset)
+                .then(a.bit_offset.cmp(&b.bit_offset))
+                .then(a.name.cmp(&b.name))
+        });
+        // Infer omitted destructor slot: Itanium destructors take
+        // two vtable entries; with known slots starting at >= 2 the
+        // destructor occupies the entries before them, with no
+        // known slots it is first. Otherwise slots stay unknown.
+        if vtable_slots.iter().any(|(s, _)| *s == u64::MAX) {
+            let known_min = vtable_slots
+                .iter()
+                .map(|(s, _)| *s)
+                .filter(|s| *s != u64::MAX)
+                .min();
+            match known_min {
+                None => {
+                    for slot in &mut vtable_slots {
+                        if slot.0 == u64::MAX {
+                            slot.0 = 0;
+                        }
+                    }
+                }
+                Some(min) if min >= 2 => {
+                    for slot in &mut vtable_slots {
+                        if slot.0 == u64::MAX {
+                            slot.0 = min - 2;
+                        }
+                    }
+                }
+                Some(_) => vtable_incomplete = true,
+            }
+        }
+        let virtual_functions = if vtable_incomplete {
+            None
+        } else if has_virtual {
+            vtable_slots.sort();
+            vtable_slots.dedup();
+            Some(vtable_slots.into_iter().map(|(_, n)| n).collect())
+        } else {
+            Some(Vec::new())
+        };
+        Aggregate {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            size,
+            alignment,
+            by_value: false,
+            resolved: true,
+            bases,
+            members,
+            virtual_functions,
+        }
+    }
+
+    fn follow_specification(&self, unit_idx: usize, offset: UnitOffset) -> (usize, UnitOffset) {
+        let mut current = (unit_idx, offset);
+        for _ in 0..4 {
+            let Ok(entry) = self.units[current.0].entry(current.1) else {
+                break;
+            };
+            let spec = av(&entry, gimli::DW_AT_specification)
+                .or_else(|| av(&entry, gimli::DW_AT_abstract_origin));
+            match spec.and_then(|v| self.resolve_ref(current.0, &v)) {
+                Some(next) if next != current => current = next,
+                _ => break,
+            }
+        }
+        current
+    }
+
+    fn extract_base(&self, unit_idx: usize, offset: UnitOffset) -> Option<AggregateBase> {
+        let entry = self.units[unit_idx].entry(offset).ok()?;
+        let type_v = av(&entry, gimli::DW_AT_type);
+        let mut visiting = Vec::new();
+        let rendered = self.render_ref(unit_idx, &type_v, 0, &mut visiting, true)?;
+        let virtuality = attr_u64(&av(&entry, gimli::DW_AT_virtuality));
+        let location = av(&entry, gimli::DW_AT_data_member_location);
+        let constant = location_constant(&location);
+        let is_virtual = virtuality.unwrap_or(0) != 0 || constant.is_none();
+        let vbase_vtable_offset = if is_virtual {
+            match &location {
+                Some(AttributeValue::Exprloc(expr)) => expr_vbase_offset(&expr.0),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Some(AggregateBase {
+            name: rendered.canonical.render(),
+            offset: if is_virtual { None } else { constant },
+            virtual_base: is_virtual,
+            vbase_vtable_offset,
+            access: access_name(attr_u64(&av(&entry, gimli::DW_AT_accessibility)))
+                .or_else(|| self.default_access.borrow().clone()),
+        })
+    }
+
+    fn extract_member(
+        &self,
+        unit_idx: usize,
+        offset: UnitOffset,
+        base_offset: u64,
+        members: &mut Vec<AggregateMember>,
+    ) {
+        let Ok(entry) = self.units[unit_idx].entry(offset) else {
+            return;
+        };
+        // Static members are not layout; artificial members
+        // (_vptr spellings differ per compiler) excluded by flag.
+        if flag_value(&av(&entry, gimli::DW_AT_declaration))
+            || flag_value(&av(&entry, gimli::DW_AT_external))
+            || flag_value(&av(&entry, gimli::DW_AT_artificial))
+        {
+            return;
+        }
+        let name = av(&entry, gimli::DW_AT_name)
+            .and_then(|v| self.attr_string(unit_idx, &v))
+            .unwrap_or_default();
+        let type_v = av(&entry, gimli::DW_AT_type);
+        let location = av(&entry, gimli::DW_AT_data_member_location);
+        let member_offset = location_constant(&location).map(|n| n.saturating_add(base_offset));
+        let bit_size = attr_u64(&av(&entry, gimli::DW_AT_bit_size));
+        let data_bit_offset = attr_u64(&av(&entry, gimli::DW_AT_data_bit_offset));
+        let legacy_bit_offset = attr_u64(&av(&entry, gimli::DW_AT_bit_offset));
+
+        // Anonymous nested aggregate: flatten members with absolute
+        // offsets (PDB normalization, spike amendment), and do not
+        // record the anonymous aggregate itself.
+        if name.is_empty() {
+            if let Some((tui, tuo)) = type_v.as_ref().and_then(|v| self.resolve_ref(unit_idx, v)) {
+                let (tui, tuo) = self.follow_specification(tui, tuo);
+                if let Ok(tentry) = self.units[tui].entry(tuo) {
+                    if matches!(
+                        tentry.tag(),
+                        gimli::DW_TAG_structure_type
+                            | gimli::DW_TAG_class_type
+                            | gimli::DW_TAG_union_type
+                    ) && av(&tentry, gimli::DW_AT_name).is_none()
+                    {
+                        let anon_offset = member_offset.unwrap_or(base_offset);
+                        for (ctag, coff) in self.children_capped(tui, tuo, MAX_MEMBERS) {
+                            if ctag == gimli::DW_TAG_member {
+                                self.extract_member(tui, coff, anon_offset, members);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let suppress = name.is_empty();
+        if suppress {
+            self.suppress_anon.set(true);
+        }
+        let mut visiting = Vec::new();
+        let rendered = self
+            .render_ref(unit_idx, &type_v, 0, &mut visiting, true)
+            .unwrap_or_else(|| Rendered::unknown("unknown"));
+        if suppress {
+            self.suppress_anon.set(false);
+        }
+
+        let (offset, bit_offset) = if let Some(dbo) = data_bit_offset {
+            // DWARF5: total bit offset from object start.
+            (Some(dbo / 8 + base_offset), Some(dbo % 8))
+        } else if let (Some(bit_size), Some(legacy)) = (bit_size, legacy_bit_offset) {
+            // DWARF4 legacy: bit offset from the MSB (big-endian
+            // numbering) of the allocation unit on little-endian.
+            let unit_bits = self
+                .type_byte_size(unit_idx, &type_v)
+                .map(|n| n.saturating_mul(8));
+            match (member_offset, unit_bits) {
+                (Some(off), Some(unit_bits)) if unit_bits >= legacy + bit_size => {
+                    let within = if self.little_endian {
+                        unit_bits - legacy - bit_size
+                    } else {
+                        legacy
+                    };
+                    (Some(off), Some(within))
+                }
+                _ => (member_offset, None),
+            }
+        } else {
+            (member_offset, None)
+        };
+
+        members.push(AggregateMember {
+            name,
+            ty: rendered.canonical.render(),
+            declared_type: rendered.declared.render(),
+            resolved: rendered.resolved,
+            offset,
+            bit_offset: if bit_size.is_some() { bit_offset } else { None },
+            bit_size,
+            access: access_name(attr_u64(&av(&entry, gimli::DW_AT_accessibility)))
+                .or_else(|| self.default_access.borrow().clone()),
+        });
+    }
+
+    fn type_byte_size(
+        &self,
+        unit_idx: usize,
+        type_v: &Option<AttributeValue<R<'a>>>,
+    ) -> Option<u64> {
+        let (ui, uo) = self.resolve_ref(unit_idx, type_v.as_ref()?)?;
+        let entry = self.units[ui].entry(uo).ok()?;
+        if let Some(size) = attr_u64(&av(&entry, gimli::DW_AT_byte_size)) {
+            return Some(size);
+        }
+        // Typedef/qualified: follow DW_AT_type.
+        let inner = av(&entry, gimli::DW_AT_type);
+        self.type_byte_size(ui, &inner)
+    }
 }
