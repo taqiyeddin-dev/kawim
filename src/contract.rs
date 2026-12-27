@@ -32,8 +32,10 @@ pub struct ExtractOptions {
     /// ELF/Mach-O file carrying DWARF. Without it, embedded DWARF
     /// and a sibling `<file>.dSYM` are used when present.
     pub debug_info: Option<PathBuf>,
-    /// PDB file for PE binaries. PDB extraction is planned for
-    /// v0.4; passing this in v0.3 is a clean, explicit error.
+    /// Explicit PDB file for PE binaries, verified against the
+    /// binary's CodeView GUID/age. Without it, a same-stem sibling
+    /// PDB (or the RSDS basename beside the binary) is used when
+    /// present and must verify.
     pub pdb: Option<PathBuf>,
 }
 
@@ -130,7 +132,7 @@ pub struct ContractSymbol {
     /// Empty for non-x86, non-function, or unmappable symbols.
     #[serde(default)]
     pub constants: Vec<Constant>,
-    /// Function signature from DWARF debug info (schema v2), when
+    /// Function signature from debug info (schema v2), when
     /// available. Stored identically on every GNU-version entry of
     /// a `(name, arch)` group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,9 +208,9 @@ fn build_contract(
     binary_path: Option<&Path>,
     options: &ExtractOptions,
 ) -> Result<Contract> {
-    if options.pdb.is_some() {
+    if options.pdb.is_some() && options.debug_info.is_some() {
         return Err(anyhow!(
-            "PDB signature extraction is not implemented yet (planned for v0.4); --pdb cannot be used in v0.3"
+            "--pdb and --debug-info cannot be used together: --pdb is for PE binaries, --debug-info for ELF/Mach-O"
         ));
     }
     let (format, entries) = analyze_bytes(bytes)?;
@@ -223,18 +225,49 @@ fn build_contract(
                 .clone()
                 .or_else(|| entry.detected_arch.clone()),
             kind: entry.symbol.kind.clone(),
+            forwarded: entry.forwarded,
         })
         .collect();
-    let dwarf = collect_signatures(
-        bytes,
-        &format,
-        &exports,
-        binary_path,
-        options.debug_info.as_deref(),
-    )?;
-    let (signatures, debug_kind, debug_origin) = match dwarf {
-        Some(outcome) => (outcome.signatures, "dwarf", outcome.origin),
-        None => (BTreeMap::new(), "none", "none".to_string()),
+    // PE signatures come from PDB; ELF/Mach-O from DWARF. Each
+    // collector rejects the other format's flag with a clean error.
+    let (signatures, debug_kind, debug_origin) = if format == "PE" {
+        if options.debug_info.is_some() {
+            return Err(anyhow!(
+                "--debug-info does not apply to PE binaries; use --pdb for PDB signature extraction"
+            ));
+        }
+        match crate::pdb::collect_signatures(
+            bytes,
+            &format,
+            &exports,
+            binary_path,
+            options.pdb.as_deref(),
+        )? {
+            Some(outcome) => (outcome.signatures, "pdb", outcome.origin),
+            None => (BTreeMap::new(), "none", "none".to_string()),
+        }
+    } else {
+        // Reject --pdb for non-PE even though the DWARF collector
+        // would ignore it.
+        if options.pdb.is_some() {
+            crate::pdb::collect_signatures(
+                bytes,
+                &format,
+                &exports,
+                binary_path,
+                options.pdb.as_deref(),
+            )?;
+        }
+        match collect_signatures(
+            bytes,
+            &format,
+            &exports,
+            binary_path,
+            options.debug_info.as_deref(),
+        )? {
+            Some(outcome) => (outcome.signatures, "dwarf", outcome.origin),
+            None => (BTreeMap::new(), "none", "none".to_string()),
+        }
     };
     let symbols = entries
         .into_iter()
@@ -868,7 +901,25 @@ pub fn compare_contracts_with_options(
 
                 let old_kinds: BTreeSet<&str> = old_syms.iter().map(|s| s.kind.as_str()).collect();
                 let new_kinds: BTreeSet<&str> = new_syms.iter().map(|s| s.kind.as_str()).collect();
-                if old_kinds != new_kinds {
+                // "export" was the generic PE/Mach-O kind before
+                // v0.4 split PE data exports out as "object"; the
+                // relabeling alone is not a kind change. Mapping
+                // "object" to "export" for comparison keeps ELF
+                // function-vs-object changes breaking.
+                let normalize = |kinds: &BTreeSet<&str>| -> BTreeSet<String> {
+                    kinds
+                        .iter()
+                        .map(|kind| {
+                            if *kind == "object" {
+                                "export".to_string()
+                            } else {
+                                kind.to_string()
+                            }
+                        })
+                        .collect()
+                };
+                let kinds_differ = normalize(&old_kinds) != normalize(&new_kinds);
+                if kinds_differ {
                     push(
                         "breaking",
                         identity,

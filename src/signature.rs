@@ -1,5 +1,5 @@
-//! Function signatures extracted from debug info (DWARF in v0.3,
-//! PDB planned for v0.4) and the canonical type renderer.
+//! Function signatures extracted from debug info (DWARF for
+//! ELF/Mach-O, PDB for PE) and the canonical type renderer.
 //!
 //! A signature records both the resolved canonical type (used for
 //! comparison) and the declared type (used for display), plus an
@@ -29,7 +29,7 @@ pub struct Parameter {
 /// A function signature recovered from debug info.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
-    /// "dwarf" (v0.3) or "pdb" (planned v0.4).
+    /// "dwarf" or "pdb".
     pub source: String,
     /// "linkage_name", "address", or "name".
     pub matched_by: String,
@@ -68,9 +68,9 @@ impl Signature {
 /// Debug-info provenance and signature coverage for a contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugInfoSummary {
-    /// "none" or "dwarf" ("pdb" planned).
+    /// "none", "dwarf", or "pdb".
     pub kind: String,
-    /// "none", "embedded", "external-file", or "dsym".
+    /// "none", "embedded", "external-file", "dsym", or "sibling".
     pub origin: String,
     /// Exported function groups with a usable signature.
     pub signatures: usize,
