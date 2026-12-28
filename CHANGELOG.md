@@ -3,6 +3,10 @@
 All notable changes to kawim are documented here. This project is an
 initial MVP, not the final product.
 
+## 0.5.1
+
+- Documentation correction: README and release text now correctly state v0.5.0 was published; no code or behavior changes.
+
 ## 0.5.0
 
 Published on GitHub Releases and crates.io.

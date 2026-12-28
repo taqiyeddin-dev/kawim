@@ -60,7 +60,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.5.0 (published) (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
+## Status: v0.5.1 (published) (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
 
 Published on GitHub Releases and crates.io (`cargo install kawim`).
 
