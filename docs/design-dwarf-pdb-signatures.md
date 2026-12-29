@@ -214,10 +214,14 @@ Sources, in priority order:
 1. Embedded DWARF (ELF `.debug_*`, Mach-O `__DWARF`).
 2. `--debug-info <path>`: a `.dSYM` bundle or a separate ELF/Mach-O
    carrying DWARF. Split DWARF (`.dwp`/`.dwo`) given explicitly is a
-   clean error in v0.3.0 ("not yet supported; planned v0.3.x") —
+   clean error in v0.3.0 ("not yet supported; planned v0.3.x" —
+   not delivered in v0.3.x; still unimplemented as of local v0.6.0,
+   skeleton/debuglink/zstd cases now warn explicitly) —
    the spike did not prove it reliable, so it is not half-supported.
 3. Auto-discovery next to the binary: `<file>.dSYM` (Mach-O).
-   Split DWARF (`.dwp`/`.dwo`) is **v0.3.x**, not v0.3.0: the
+   Split DWARF (`.dwp`/`.dwo`) was planned for **v0.3.x**, not
+   v0.3.0 (not delivered there; still unimplemented as of local
+   v0.6.0): the
    `.dwp` CU index is the most delicate part of gimli, and under
    this document's own definition of done it must not hold the
    first DWARF release hostage. Network fetching (debuginfod) is
@@ -418,8 +422,10 @@ A version (v0.3 DWARF, v0.4 PDB) is done only when **all** hold:
    auto-discovery, `--debug-info`, `inspect --signatures`,
    classification, full testing plan including gcc-vs-clang
    zero-change verification, real-world validation.
-3. **v0.3.x — split DWARF**: `.dwp`/`.dwo` auto-discovery with the
-   same definition of done, shipped only when its own tests pass.
+3. **Split DWARF** (planned v0.3.x, not delivered; still
+   unimplemented as of local v0.6.0): `.dwp`/`.dwo` auto-discovery
+   with the same definition of done, shipped only when its own
+   tests pass.
 4. **v0.4.0 — PDB complete**: `--pdb` with exact GUID/age check,
    `LF_PROCEDURE`/`LF_MFUNCTION`, calling conventions, cross-format
    equivalence tests, Windows CI fixture.
