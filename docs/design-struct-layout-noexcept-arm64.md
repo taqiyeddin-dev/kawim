@@ -1,6 +1,6 @@
 # Design: struct layout, noexcept, and ARM64 constants
 
-Status: **layout+noexcept implemented and published as v0.5.0 (schema v3); ARM64 constants designed only, not implemented.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null`.
+Status: **layout+noexcept implemented and published as v0.5.0 (schema v3); v0.5.1 was a docs-status correction; ARM64 constants designed only, not implemented. noexcept remains unaddressed at 0/N coverage in published versions and local v0.6.0.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null`.
 Gate order
 as before: design → spike → implementation → publish only on explicit
 approval, merge only after Linux, Windows, and macOS CI each actually
@@ -437,7 +437,10 @@ Recommended split, designed together but shipped separately:
 1. **v0.5.0 — struct layout + noexcept tri-state, schema v3.**
    These close proven breaking-change blindness and share the
    schema bump and coverage plumbing.
-2. **v0.5.1 (or v0.6.0) — ARM64 constants.** No schema change;
+2. **A later release (version not yet assigned) — ARM64 constants.**
+   v0.5.1 shipped as a docs-status correction and v0.6.0 (local)
+   carries validation/audit fixes; ARM64 constants remain designed
+   only, not implemented. No schema change;
    decoder spike risk is independent and must not block layout.
 
 Shipping all three in one release was rejected: the ARM64 decoder
@@ -520,8 +523,9 @@ have one clear story for contract consumers.
 
 ## Unverified items
 
-- MSVC noexcept encoding (TPI, mangling) and MSVC layout record
-  shapes beyond clang-cl: Windows CI spike.
+- MSVC noexcept encoding (TPI, mangling): still unverified.
+  MSVC layout record shapes are now partly covered by Windows CI
+  fixture regeneration.
 - Apple clang Mach-O noexcept/layout specifics (dSYM aggregates).
 - `DW_AT_thrown_types` producers in the wild; frequency assumed
   near zero.

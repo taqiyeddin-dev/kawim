@@ -1,11 +1,163 @@
 # Changelog
 
-All notable changes to kawim are documented here. This project is an
-initial MVP, not the final product.
+All notable changes to kawim are documented here. kawim is pre-1.0:
+the contract schema and classification rules may still change
+between 0.x releases; each entry states what is implemented and
+what remains open.
+
+## 0.6.0 — 2026-12-29
+
+- **Publishing is gated on three-platform CI** (process fix, no
+  behavior change): `release.yml` and `publish-crates.yml` now run
+  the reusable CI suite (Linux, Windows, macOS) and their
+  build/publish jobs `needs:` it, so a tag alone can no longer
+  publish if any platform fails, is cancelled, or is skipped.
+  Manual `workflow_dispatch` publishing must name the version
+  explicitly and is checked against `Cargo.toml` like a tag.
+
+- **Audit major/minor fixes** (behavior changes noted): constants
+  scan caps (64 KiB scan, 64 kept, 512-byte unknown-size cap) and
+  ordinal-only PE exports now warn instead of silently evicting or
+  skipping; non-x86 architectures record an explicit
+  constants-unavailable warning (ARM64 constants remain
+  unimplemented). Function-size movement is compatible (not ABI),
+  object size stays suspicious; a breaking signature change no
+  longer double-reports the same edit's size/constants movement;
+  summary counts unchanged symbol groups and unchanged aggregates
+  separately; text reports cap enumeration at 100 changes per
+  severity (JSON/Markdown complete). Anonymous aggregates are
+  never breaking alone, strict included (previously a removed
+  anonymous layout promoted to breaking under strict); bitfield
+  details name byte/bit offsets. DWARF aggregate/enum names are
+  namespace-qualified (`struct demo::Widget`, matching PDB
+  spelling; previously unqualified, so same-named types in
+  different namespaces collided) — re-extract contracts to pick up
+  qualified names. A local DWARF variable can no longer shadow or
+  block an exported data object. The public-visibility signal
+  records its reason (`public_signal_reason`); PDB exported data
+  objects collect their aggregate, and PDB's missing
+  declaration-file/alignment/typedef data is an explicit warning.
+  Contract parsing is bounded before YAML allocation (64 MiB size
+  cap, anchor/alias caps, unknown kind/binding/format and
+  duplicate symbol/member rejection, unknown-field rejection);
+  input files are size-capped before reading. Split DWARF
+  skeleton units, unfollowed `.gnu_debuglink`, and
+  zstd-compressed debug sections warn and degrade instead of
+  failing or staying silent (split DWARF itself remains
+  unsupported). DWARF calling conventions are recorded when
+  stated. `struct` <-> `class` at identical layout is a compatible
+  note, not breaking. Atomic contract writes use an unpredictable
+  O_EXCL temp file and fsync the directory. Workflow actions are
+  SHA-pinned (Dependabot keeps them current), push CI is main-only
+  to avoid duplicate macOS runner queues, and CI runs
+  `cargo audit`. ARM64 immediate constants are still not
+  extracted, and split DWARF is still unsupported; neither is in
+  this release.
+- **Library identity recorded and compared** (behavior change):
+  contracts now record `source.library_name` (ELF `DT_SONAME`,
+  PE export-directory DLL name, Mach-O `LC_ID_DYLIB` install
+  name; schema v4). A changed or removed identity is breaking
+  even when every symbol is identical — consumers load by that
+  name; previously a SONAME-only change verified OK. Verifying
+  a binary of a different format or architecture than the
+  contract is now an explicit error instead of a misleading
+  symbol diff.
+- **Typedef retarget is breaking in DWARF too** (behavior
+  change): `typedef int handle_t` -> `typedef long handle_t`
+  previously verified compatible because the declared name was
+  unchanged; only an aggregate tag rename behind an unchanged
+  typedef remains compatible. PDB already caught this; DWARF
+  now agrees. A typedef rename with the same underlying type
+  remains compatible.
+- **`--public-type` force-collects; unmatched allowlist entries
+  warn** (behavior change): a declared public type is collected
+  from debug info even when no exported signature names it
+  (the `void*`/varargs ABI surface, e.g. `sqlite3_api_routines`),
+  in both DWARF and PDB. A `--public-type`/`--suppress-type`
+  entry matching no aggregate now produces an explicit
+  unmatched warning in the contract/report instead of silently
+  doing nothing.
+- **Reachability tiers for layout classification** (contract
+  schema v4): aggregates are recorded as `by_value`,
+  `direct_pointer` (named in an exported signature only behind a
+  pointer), or `transitive` (reached only through pointer members
+  of other aggregates — internal by construction). Layout changes
+  are breaking for by-value/observable aggregates, suspicious for
+  direct-pointer aggregates without a public-visibility signal,
+  and compatible internal notes (grouped count) for transitive
+  aggregates. `--strict-signatures` promotes direct-pointer layout
+  changes to breaking and transitive ones to suspicious. Public
+  signals: definition in a public header (`include/<file>`,
+  `include/<project>/` matching the versioned source root, or a
+  header at the compilation directory root; system headers,
+  `*_local` headers, and other `include/` subdirectories such as
+  `include/crypto/` do not signal), exported data object type,
+  containing class of exported member functions, and the new
+  repeatable `--public-type <name>` / `--suppress-type <name>`
+  flags on `extract` (recorded in the contract) and `verify`
+  (reported overrides). Anonymous aggregates pair by kind+size
+  only and are never breaking on their own. Disclosed trade-off:
+  a caller-allocated public struct with no signal reads suspicious,
+  not breaking — visible, and promotable with `--public-type` or
+  strict mode.
+- **DWARF extraction no longer truncates silently**: the CU walk
+  is uncapped under a global DIE budget (exceeding it is a hard
+  error refusing partial extraction), fixing tail subprograms
+  being lost on large single-CU libraries (SQLite signature
+  coverage is now full). Every remaining cap reports an extraction
+  warning, stored in the contract (`debug_info.warnings`), printed
+  by `extract`/`inspect`, and surfaced by `verify` in text,
+  Markdown, and JSON; truncation is suspicious by default and
+  breaking under `--strict-signatures`.
+- **Const-only signature changes classified by direction**:
+  parameter pointee const added and return pointee const removed
+  are compatible widenings; the reverse directions, nested-pointer
+  const, and volatile changes are suspicious (breaking under
+  strict); top-level const is compatible. Const plus a real type
+  change remains breaking.
+- Schema v4 extract; `verify` accepts schema v1–v4. Schema v3
+  contracts verify with reduced tiers and the report discloses
+  it; `--strict-signatures` against a pre-v4 contract is an
+  explicit error asking for a re-extract.
+- Revalidated on the same OpenSSL/SQLite/zlib pairs that exposed
+  these defects: every ABI-compatible upgrade now exits 0 with
+  debug info, OpenSSL 1.1.1→3.0 still exits 2 with const-only
+  records out of the breaking count, SQLite signature coverage is
+  full, and no extraction warnings occur on those pairs.
+- **External DWARF identity is verified** (behavior change):
+  `--debug-info` files and auto-discovered `.dSYM` bundles are
+  checked against the binary by GNU build-id, `.gnu_debuglink`
+  CRC32, Mach-O UUID, and architecture. A mismatch is a hard
+  error naming both identities — signatures from a different
+  build are never attached — mirroring the PDB GUID+age check.
+  When no identity evidence exists, extraction succeeds with an
+  explicit "identity could not be verified" warning instead of
+  silence. Previously a wrong debug file attached confident
+  wrong signatures, and an architecture mismatch yielded zero
+  signatures silently.
+- **Hostile cyclic DWARF cannot crash extraction**: anonymous
+  aggregate flattening and member-size type following now carry
+  depth/cycle/member budgets (a self-referential anonymous
+  aggregate or typedef previously overflowed the stack), the CU
+  walk's child collection is bounded by the DIE budget before
+  allocating, and type rendering has a global budget against
+  DAG-shaped type graphs. Cycles degrade to unresolved types
+  with an extraction warning.
+- **noexcept limitation unchanged**: removing `noexcept` still
+  verifies as OK with zero recorded coverage
+  (`noexcept recorded for 0/N`), because neither DWARF nor PDB
+  encodes it. This release does not fix that.
 
 ## 0.5.1
 
-- Documentation correction: README and release text now correctly state v0.5.0 was published; no code or behavior changes.
+Published on crates.io (2026-12-28). Corrective release:
+documentation status text only, no code or behavior changes. The
+GitHub Release currently contains only the source archives — the
+macOS arm64 build repeatedly failed to acquire a runner, so the
+four platform archives and `SHA256SUMS` are still missing pending
+a successful re-run; this entry will be updated when they are
+attached. Install with `cargo install kawim`, or use the v0.5.0
+archives.
 
 ## 0.5.0
 
@@ -77,11 +229,13 @@ Published on GitHub Releases and crates.io.
   kind `export`, counted and unsigned.
 - Validated on a real mbedTLS 3.6.2 Windows DLL+PDB pair:
   1190/1190 exported functions signed. MSVC-produced fixtures are
-  regenerated and tested in Windows CI; MSVC record shapes, OMAP
-  on a real MSVC optimized DLL, and OpenSSL Windows coverage are
-  unverified until that CI runs.
+  regenerated and tested in Windows CI, which has run green
+  (PR #9). OMAP on a real MSVC optimized DLL, incremental-link age
+  pairs, and OpenSSL Windows coverage remain unverified.
 
 ## 0.3.1
+
+Published on GitHub Releases and crates.io.
 
 - Strict verify (opt-in): `kawim verify --strict-signatures`
   reclassifies unverifiable signatures (stripped new binary, missing
@@ -101,6 +255,8 @@ Published on GitHub Releases and crates.io.
   opaque types in real libraries).
 
 ## 0.3.0
+
+Published on GitHub Releases and crates.io.
 
 - DWARF function signatures: `kawim extract` now writes contract
   schema v2 with per-symbol signatures when DWARF debug info is
@@ -130,7 +286,9 @@ Published on GitHub Releases and crates.io.
   per-platform archives plus `SHA256SUMS` to GitHub Releases.
 - Contract files are written atomically. `--pdb` is a clean error
   in v0.3 (PDB extraction planned for v0.4); split DWARF
-  (`.dwp`/`.dwo`) is a clean error (planned for v0.3.x).
+  (`.dwp`/`.dwo`) is a clean error. It was planned for v0.3.x, was
+  not delivered there, and remains unimplemented as of 0.6.0
+  (local); no release is currently scheduled for it.
 
 ## 0.2.0
 
@@ -155,3 +313,10 @@ Published on GitHub Releases and crates.io.
   symbols of ELF, PE, and Mach-O binaries (including fat Mach-O and
   GNU symbol versions), with deterministic output, a stable JSON
   schema, and graceful errors on malformed input.
+
+[0.6.0]: https://github.com/taqiyeddin-dev/kawim/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/taqiyeddin-dev/kawim/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/taqiyeddin-dev/kawim/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/taqiyeddin-dev/kawim/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/taqiyeddin-dev/kawim/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/taqiyeddin-dev/kawim/releases/tag/v0.3.0

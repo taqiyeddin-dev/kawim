@@ -21,11 +21,12 @@ pub use contract::{
     render_verify_markdown, render_verify_text, verify, verify_with_all_options,
     verify_with_options, write_contract_atomic, Change, Constant, Contract, ContractSource,
     ContractSymbol, CoverageGate, ExtractOptions, LayoutCoveragePair, SignatureCoverage, Summary,
-    VerifyOptions, VerifyReport, CONTRACT_SCHEMA_VERSION, MIN_CONTRACT_SCHEMA_VERSION,
+    VerifyOptions, VerifyReport, CONTRACT_SCHEMA_VERSION, MAX_CONTRACT_BYTES,
+    MIN_CONTRACT_SCHEMA_VERSION,
 };
 pub use signature::{
     Aggregate, AggregateBase, AggregateMember, Coverage, DebugInfoSummary, LayoutCoverage,
-    Parameter, Signature,
+    Parameter, Reachability, Signature,
 };
 
 use std::collections::{BTreeSet, HashMap};
@@ -102,7 +103,7 @@ pub fn inspect_with_options(
     signatures: bool,
     options: &ExtractOptions,
 ) -> Result<Report> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))?;
+    let bytes = read_input_capped(path)?;
     let mut report =
         inspect_bytes(&bytes).with_context(|| format!("cannot parse '{}'", path.display()))?;
     report.file = path.display().to_string();
@@ -110,12 +111,17 @@ pub fn inspect_with_options(
         // Reuse contract extraction for signature matching so inspect
         // and extract can never disagree.
         let contract = extract_with_options(path, None, options)?;
-        let mut by_group: std::collections::BTreeMap<(String, Option<String>), Signature> =
-            std::collections::BTreeMap::new();
+        // Hash-indexed lookup (audit item 15): inspect must not be
+        // O(symbols x groups) on large libraries.
+        let mut by_group: HashMap<(String, Option<String>), Signature> = HashMap::new();
+        let mut by_name: HashMap<String, Signature> = HashMap::new();
         for symbol in &contract.symbols {
             if let Some(sig) = &symbol.signature {
                 by_group
                     .entry((symbol.name.clone(), symbol.arch.clone()))
+                    .or_insert_with(|| sig.clone());
+                by_name
+                    .entry(symbol.name.clone())
                     .or_insert_with(|| sig.clone());
             }
         }
@@ -123,13 +129,12 @@ pub fn inspect_with_options(
         // set for fat Mach-O. Match on name first, then arch when
         // the report carries one.
         for symbol in &mut report.symbols {
-            let found = by_group
-                .iter()
-                .find(|((name, arch), _)| {
-                    name == &symbol.name && (symbol.arch.is_none() || arch == &symbol.arch)
-                })
-                .map(|(_, sig)| sig.clone());
-            symbol.signature = found;
+            symbol.signature = match &symbol.arch {
+                Some(arch) => by_group
+                    .get(&(symbol.name.clone(), Some(arch.clone())))
+                    .cloned(),
+                None => by_name.get(&symbol.name).cloned(),
+            };
         }
         report.debug_info = contract.source.debug_info.clone();
     }
@@ -156,10 +161,27 @@ pub fn inspect_with_options(
     Ok(report)
 }
 
+/// Input size cap, checked from metadata before reading the file
+/// into memory (audit item 15).
+pub const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(crate) fn read_input_capped(path: &Path) -> Result<Vec<u8>> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("cannot read '{}'", path.display()))?;
+    if metadata.len() > MAX_INPUT_BYTES {
+        return Err(anyhow!(
+            "input '{}' is too large: {} bytes (limit {MAX_INPUT_BYTES})",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))
+}
+
 /// Inspect exported symbols from raw bytes. `file` in the report is empty;
 /// callers that know a path should use [`inspect`] instead.
 pub fn inspect_bytes(bytes: &[u8]) -> Result<Report> {
-    let (format, entries) = analyze_bytes(bytes)?;
+    let (format, entries, _library_name, _warnings) = analyze_bytes(bytes)?;
     let symbols: Vec<Symbol> = entries.into_iter().map(|e| e.symbol).collect();
     Ok(Report {
         file: String::new(),
@@ -181,6 +203,10 @@ pub(crate) struct Entry {
     /// Immediate constants from x86/x86-64 disassembly of the function
     /// body; empty for non-x86, non-function, or unmappable symbols.
     pub constants: Vec<u64>,
+    /// Constants scan hit a cap (scan bytes or kept-count): the
+    /// recorded set may be incomplete and must warn, never evict
+    /// silently (audit item 9).
+    pub constants_truncated: bool,
     /// Candidate addresses for DWARF low_pc matching.
     pub match_addresses: Vec<u64>,
     /// PE forwarded export: no code in this image.
@@ -189,13 +215,33 @@ pub(crate) struct Entry {
 
 /// Parse a binary and return its format and exported-symbol entries,
 /// deterministically sorted and deduplicated.
-pub(crate) fn analyze_bytes(bytes: &[u8]) -> Result<(String, Vec<Entry>)> {
+/// Returns (format, entries, library identity name): ELF
+/// DT_SONAME, PE export-directory DLL name, Mach-O LC_ID_DYLIB
+/// install name; None when the binary records none.
+#[allow(clippy::type_complexity)] // (format, entries, library name, warnings)
+pub(crate) fn analyze_bytes(
+    bytes: &[u8],
+) -> Result<(String, Vec<Entry>, Option<String>, Vec<String>)> {
     let object =
         Object::parse(bytes).map_err(|e| anyhow!("unsupported or malformed binary: {e}"))?;
-    let (format, mut entries) = match object {
-        Object::Elf(elf) => ("ELF".to_string(), elf_exports(bytes, &elf)),
-        Object::PE(pe) => ("PE".to_string(), pe_exports(bytes, &pe)),
-        Object::Mach(mach) => mach_exports(&mach)?,
+    let (format, mut entries, library_name, mut warnings) = match object {
+        Object::Elf(elf) => {
+            let (entries, warnings) = elf_exports(bytes, &elf);
+            (
+                "ELF".to_string(),
+                entries,
+                elf.soname.map(str::to_string),
+                warnings,
+            )
+        }
+        Object::PE(pe) => {
+            let (entries, warnings) = pe_exports(bytes, &pe);
+            ("PE".to_string(), entries, pe.name.map(str::to_string), warnings)
+        }
+        Object::Mach(mach) => {
+            let (format, entries, library_name) = mach_exports(&mach)?;
+            (format, entries, library_name, Vec::new())
+        }
         Object::Archive(_) => {
             return Err(anyhow!(
                 "static archives (.a/.lib) are not supported yet; inspect a shared library or executable"
@@ -212,7 +258,34 @@ pub(crate) fn analyze_bytes(bytes: &[u8]) -> Result<(String, Vec<Entry>)> {
         symbol_order(&a.symbol, &b.symbol).then_with(|| a.constants.cmp(&b.constants))
     });
     entries.dedup_by(|a, b| a.symbol == b.symbol);
-    Ok((format, entries))
+    // Constants caps and architecture coverage are first-class
+    // warnings: a capped scan can fabricate constants_removed, and
+    // non-x86 binaries have no constants at all (audit items 9/17).
+    let truncated = entries.iter().filter(|e| e.constants_truncated).count();
+    if truncated > 0 {
+        warnings.push(format!(
+            "extraction truncated: immediate-constants scan capped for {truncated} symbol(s) (scan limit {MAX_SCAN_BYTES} bytes, at most {MAX_CONSTANTS} constants kept per symbol, {UNKNOWN_SIZE_SCAN_CAP}-byte cap when function size is unrecorded); recorded constants may be incomplete"
+        ));
+    }
+    let mut non_x86: BTreeSet<String> = BTreeSet::new();
+    for entry in &entries {
+        if matches!(entry.symbol.kind.as_str(), "function" | "ifunc" | "export") && !entry.forwarded
+        {
+            if let Some(arch) = &entry.detected_arch {
+                if arch != "x86_64" && arch != "i386" {
+                    non_x86.insert(arch.clone());
+                }
+            }
+        }
+    }
+    for arch in non_x86 {
+        warnings.push(format!(
+            "immediate constants not extracted for {arch} (x86/x86-64 only); constants diffing is unavailable for this architecture"
+        ));
+    }
+    warnings.sort();
+    warnings.dedup();
+    Ok((format, entries, library_name, warnings))
 }
 
 fn symbol_order(a: &Symbol, b: &Symbol) -> std::cmp::Ordering {
@@ -250,7 +323,7 @@ const UNKNOWN_SIZE_SCAN_CAP: usize = 512;
 /// addresses that change between innocent rebuilds. Decoding stops at
 /// the first invalid instruction; when `stop_at_ret` is set (unknown
 /// function size), it also stops after the first `ret`/`int3`.
-fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> Vec<u64> {
+fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>, bool) {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
     let mut decoder = Decoder::new(bitness, code, DecoderOptions::NONE);
     let mut found = BTreeSet::new();
@@ -286,7 +359,8 @@ fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> Vec<u64> {
             break;
         }
     }
-    found.into_iter().take(MAX_CONSTANTS).collect()
+    let truncated = found.len() > MAX_CONSTANTS;
+    (found.into_iter().take(MAX_CONSTANTS).collect(), truncated)
 }
 
 /// Slice `bytes[offset..offset+len]` with all arithmetic checked.
@@ -310,7 +384,7 @@ fn elf_arch(e_machine: u16) -> Option<&'static str> {
     }
 }
 
-fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
+fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> (Vec<Entry>, Vec<String>) {
     let detected_arch = elf_arch(elf.header.e_machine).map(str::to_string);
     let bitness = match elf.header.e_machine {
         62 => Some(64),
@@ -391,7 +465,7 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
         // Constants: only for x86/x86-64 functions with a recorded
         // size, mapped through PT_LOAD segments (st_value is a virtual
         // address, not a file offset).
-        let constants = match bitness {
+        let (constants, constants_truncated) = match bitness {
             Some(bitness) if (kind == "function" || kind == "ifunc") && sym.st_size > 0 => {
                 let code = elf
                     .program_headers
@@ -410,11 +484,14 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
                         checked_slice(bytes, offset, len)
                     });
                 match code {
-                    Some(code) => extract_constants(code, bitness, false),
-                    None => Vec::new(),
+                    Some(code) => {
+                        let (constants, capped) = extract_constants(code, bitness, false);
+                        (constants, capped || sym.st_size > MAX_SCAN_BYTES as u64)
+                    }
+                    None => (Vec::new(), true),
                 }
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
         out.push(Entry {
             symbol: Symbol {
@@ -430,11 +507,12 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Vec<Entry> {
             },
             detected_arch: detected_arch.clone(),
             constants,
+            constants_truncated,
             match_addresses: vec![sym.st_value],
             forwarded: false,
         });
     }
-    out
+    (out, Vec::new())
 }
 
 fn pe_arch(machine: u16) -> Option<&'static str> {
@@ -448,7 +526,7 @@ fn pe_arch(machine: u16) -> Option<&'static str> {
     }
 }
 
-fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
+fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> (Vec<Entry>, Vec<String>) {
     let machine = pe.header.coff_header.machine;
     let detected_arch = pe_arch(machine).map(str::to_string);
     let bitness = match machine {
@@ -462,7 +540,20 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
     rvas.sort_unstable();
     rvas.dedup();
 
-    pe.exports
+    let ordinal_only = pe
+        .exports
+        .iter()
+        .filter(|e| e.name.is_none() || e.name == Some(""))
+        .count();
+    let warnings = if ordinal_only > 0 {
+        vec![format!(
+            "extraction truncated: {ordinal_only} ordinal-only PE export(s) skipped (no name to record in a contract); their removal would not be detected"
+        )]
+    } else {
+        Vec::new()
+    };
+    let entries: Vec<Entry> = pe
+        .exports
         .iter()
         .filter_map(|export| {
             // Ordinal-only exports have no name; a contract diff needs
@@ -497,10 +588,10 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
             // (their "code" is a forwarder string), and only when the
             // RVA lands in an executable section (data exports would
             // otherwise decode as garbage constants).
-            let constants = match bitness {
+            let (constants, constants_truncated) = match bitness {
                 Some(bitness) if !forwarded => {
                     if !executable {
-                        Vec::new()
+                        (Vec::new(), false)
                     } else {
                         let next = rvas.iter().copied().find(|&other| other > rva);
                         let mut cap = UNKNOWN_SIZE_SCAN_CAP as u64;
@@ -520,17 +611,27 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                             }
                             checked_slice(bytes, offset as u64, cap).or_else(|| bytes.get(offset..))
                         });
+                        // The unknown-size scan cap bound when the
+                        // next export (or recorded size) lies beyond
+                        // it: constants past the cap are unseen.
+                        let scan_capped = cap >= UNKNOWN_SIZE_SCAN_CAP as u64
+                            && next
+                                .map(|n| n - rva > UNKNOWN_SIZE_SCAN_CAP as u64)
+                                .unwrap_or(export.size as u64 > UNKNOWN_SIZE_SCAN_CAP as u64);
                         match code {
-                            Some(code) => extract_constants(
-                                &code[..code.len().min(cap as usize)],
-                                bitness,
-                                true,
-                            ),
-                            None => Vec::new(),
+                            Some(code) => {
+                                let (constants, capped) = extract_constants(
+                                    &code[..code.len().min(cap as usize)],
+                                    bitness,
+                                    true,
+                                );
+                                (constants, capped || scan_capped)
+                            }
+                            None => (Vec::new(), true),
                         }
                     }
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), false),
             };
             Some(Entry {
                 symbol: Symbol {
@@ -548,14 +649,16 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> Vec<Entry> {
                 },
                 detected_arch: detected_arch.clone(),
                 constants,
+                constants_truncated,
                 match_addresses: vec![rva],
                 forwarded,
             })
         })
-        .collect()
+        .collect();
+    (entries, warnings)
 }
 
-fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
+fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>, Option<String>)> {
     fn from_macho(macho: &goblin::mach::MachO<'_>, arch: Option<String>) -> Result<Vec<Entry>> {
         let exports = macho
             .exports()
@@ -588,7 +691,7 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
             .into_iter()
             .filter(|e| !e.name.is_empty())
             .map(|e| {
-                let constants = match bitness {
+                let (constants, constants_truncated) = match bitness {
                     // Only regular exports point at code in this file;
                     // re-exports/stubs/thread-locals do not.
                     Some(bitness)
@@ -624,12 +727,19 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
                                     seg.data.get(start..end)
                                 })
                             });
+                        let scan_capped = cap >= UNKNOWN_SIZE_SCAN_CAP as u64
+                            && next
+                                .map(|n| n - e.offset > UNKNOWN_SIZE_SCAN_CAP as u64)
+                                .unwrap_or(e.size as u64 > UNKNOWN_SIZE_SCAN_CAP as u64);
                         match code {
-                            Some(code) => extract_constants(code, bitness, true),
-                            None => Vec::new(),
+                            Some(code) => {
+                                let (constants, capped) = extract_constants(code, bitness, true);
+                                (constants, capped || scan_capped)
+                            }
+                            None => (Vec::new(), true),
                         }
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), false),
                 };
                 Entry {
                     symbol: Symbol {
@@ -645,6 +755,7 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
                     },
                     detected_arch: detected_arch.clone(),
                     constants,
+                    constants_truncated,
                     forwarded: false,
                     match_addresses: {
                         let mut addrs = vec![e.offset];
@@ -661,21 +772,29 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>)> {
     }
 
     match mach {
-        Mach::Binary(macho) => Ok(("Mach-O".to_string(), from_macho(macho, None)?)),
+        Mach::Binary(macho) => Ok((
+            "Mach-O".to_string(),
+            from_macho(macho, None)?,
+            macho.name.map(str::to_string),
+        )),
         Mach::Fat(fat) => {
             // Merge exports from every architecture slice, tagging each
             // symbol with its slice architecture.
             let mut all = Vec::new();
+            let mut library_name: Option<String> = None;
             for (i, header) in fat.iter_arches().enumerate() {
                 let header = header.map_err(|e| anyhow!("cannot read fat Mach-O slice: {e}"))?;
                 let slice = fat
                     .get(i)
                     .map_err(|e| anyhow!("cannot read fat Mach-O slice: {e}"))?;
                 if let SingleArch::MachO(macho) = slice {
+                    if library_name.is_none() {
+                        library_name = macho.name.map(str::to_string);
+                    }
                     all.extend(from_macho(&macho, Some(arch_name(header.cputype)))?);
                 }
             }
-            Ok(("Mach-O (fat)".to_string(), all))
+            Ok(("Mach-O (fat)".to_string(), all, library_name))
         }
     }
 }
@@ -740,7 +859,7 @@ mod tests {
             0xba, 0xff, 0xff, 0xff, 0xff, // mov edx, -1 (trivial, dropped)
             0xc3, // ret
         ];
-        assert_eq!(extract_constants(&code, 64, false), vec![0xdead_beef]);
+        assert_eq!(extract_constants(&code, 64, false).0, vec![0xdead_beef]);
         // Garbage/truncated code must not panic.
         let _ = extract_constants(&[0xff, 0xff, 0xff], 64, true);
         let _ = extract_constants(&[], 32, true);
@@ -752,7 +871,8 @@ mod tests {
             code.extend_from_slice(&(0x1000 + i).to_le_bytes());
         }
         code.push(0xc3);
-        assert_eq!(extract_constants(&code, 64, false).len(), MAX_CONSTANTS);
+        assert_eq!(extract_constants(&code, 64, false).0.len(), MAX_CONSTANTS);
+        assert!(extract_constants(&code, 64, false).1);
     }
 
     #[test]

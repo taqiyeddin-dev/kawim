@@ -10,6 +10,9 @@ JSON policy fields are omitted in default mode (present whenever a
 policy flag is given), because "always present" conflicted with
 the byte-identical default-report requirement; byte-identical
 default output won.
+Amendment (local v0.6.0): strict mode requires a schema v4
+contract (reachability tiers and extraction warnings); pre-v4
+contracts get an explicit re-extract error.
 
 ## User principle
 

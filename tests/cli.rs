@@ -116,7 +116,7 @@ fn extract_then_verify_self_is_ok() {
         String::from_utf8_lossy(&out.stderr)
     );
     let yaml = std::fs::read_to_string(&contract).unwrap();
-    assert!(yaml.contains("schema_version: 3"), "yaml was:\n{yaml}");
+    assert!(yaml.contains("schema_version: 4"), "yaml was:\n{yaml}");
     assert!(yaml.contains("tool: kawim"), "yaml was:\n{yaml}");
 
     let out = kawim()
@@ -156,13 +156,23 @@ fn extract_then_verify_self_is_ok() {
 fn verify_missing_symbol_is_breaking_exit_2() {
     let dir = temp_dir("verify-breaking");
     let contract = dir.join("fake.contract.yaml");
+    // The contract format must match the test binary's own format:
+    // verify rejects format mismatches with exit 1 (audit item 3).
+    let format = if cfg!(target_os = "windows") {
+        "PE"
+    } else if cfg!(target_os = "macos") {
+        "Mach-O"
+    } else {
+        "ELF"
+    };
     std::fs::write(
         &contract,
-        "\
+        format!(
+            "\
 schema_version: 1
 tool: kawim
 tool_version: 0.2.0
-source: {file: libfoo.so, format: ELF}
+source: {{file: libfoo.so, format: {format}}}
 symbols:
 - name: kawim_fake_missing_symbol
   kind: function
@@ -171,6 +181,7 @@ symbols:
   size: 16
   constants: []
 ",
+        ),
     )
     .unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -220,7 +231,7 @@ fn extract_to_stdout_is_yaml() {
     let out = kawim().arg("extract").arg(&exe).output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("schema_version: 3"), "stdout was: {stdout}");
+    assert!(stdout.contains("schema_version: 4"), "stdout was: {stdout}");
     // Basename only, never an absolute path in the contract.
     assert!(!stdout.contains("/home/"), "stdout was: {stdout}");
 }

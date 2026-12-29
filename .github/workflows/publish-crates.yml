@@ -9,30 +9,57 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, e.g. v0.6.0 (must match Cargo.toml)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  # Three-platform gate: publishing to crates.io is irreversible,
+  # so it must never happen on a tag alone. Linux, Windows, and
+  # macOS CI must all actually run and succeed first; a
+  # failed/cancelled/skipped platform blocks `publish` via `needs:`.
+  test:
+    name: test (three platforms)
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   publish:
     name: publish crate
+    needs: test
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
-      - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/')
+      # Runs on every trigger: a tag must match Cargo.toml, and a
+      # manual dispatch must name the same version explicitly.
+      # Dispatch can no longer skip the version check.
+      - name: Verify version matches Cargo.toml
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            requested="${INPUT_VERSION}"
+          else
+            requested="${GITHUB_REF_NAME}"
+          fi
+          if [ "v${version}" != "${requested}" ]; then
+            echo "Requested ${requested} does not match Cargo.toml version ${version}" >&2
             exit 1
           fi
 
@@ -54,7 +81,7 @@ jobs:
 
       - name: Authenticate to crates.io
         if: steps.check.outputs.skip != 'true'
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: auth
 
       - name: Publish crate

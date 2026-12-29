@@ -70,6 +70,14 @@ enum Command {
         /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
         pdb: Option<PathBuf>,
+        /// Declare an aggregate type public/observable
+        /// (repeatable): its layout changes are breaking.
+        #[arg(long = "public-type", value_name = "NAME")]
+        public_types: Vec<String>,
+        /// Declare an aggregate type internal (repeatable):
+        /// excluded from layout diffing.
+        #[arg(long = "suppress-type", value_name = "NAME")]
+        suppressed_types: Vec<String>,
     },
     /// Verify a binary against a previously extracted contract.
     ///
@@ -101,6 +109,14 @@ enum Command {
         /// this percentage (0-100).
         #[arg(long, value_name = "0-100", allow_hyphen_values = true)]
         min_signature_coverage: Option<String>,
+        /// Verify-time override: declare an aggregate type
+        /// public/observable (repeatable).
+        #[arg(long = "public-type", value_name = "NAME")]
+        public_types: Vec<String>,
+        /// Verify-time override: declare an aggregate type
+        /// internal (repeatable).
+        #[arg(long = "suppress-type", value_name = "NAME")]
+        suppressed_types: Vec<String>,
     },
 }
 
@@ -125,6 +141,15 @@ fn write_stdout(text: &str) -> Result<()> {
     }
 }
 
+/// Write a line to stderr, ignoring a closed pipe instead of
+/// panicking the way `eprintln!` would on EPIPE (audit item 27).
+fn write_stderr(text: &str) {
+    let stderr = io::stderr();
+    let mut out = stderr.lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.write_all(b"\n");
+}
+
 fn run() -> Result<u8> {
     let cli = Cli::parse();
     match cli.command {
@@ -136,9 +161,19 @@ fn run() -> Result<u8> {
             debug_info,
             pdb,
         } => {
-            let options = kawim::ExtractOptions { debug_info, pdb };
+            let options = kawim::ExtractOptions {
+                debug_info,
+                pdb,
+                public_types: Vec::new(),
+                suppressed_types: Vec::new(),
+            };
             let report =
                 kawim::inspect_with_options(&path, filter.as_deref(), signatures, &options)?;
+            if let Some(info) = &report.debug_info {
+                for warning in &info.warnings {
+                    write_stderr(&format!("warning: {warning}"));
+                }
+            }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
@@ -192,9 +227,21 @@ fn run() -> Result<u8> {
             filter,
             debug_info,
             pdb,
+            public_types,
+            suppressed_types,
         } => {
-            let options = kawim::ExtractOptions { debug_info, pdb };
+            let options = kawim::ExtractOptions {
+                debug_info,
+                pdb,
+                public_types,
+                suppressed_types,
+            };
             let contract = kawim::extract_with_options(&path, filter.as_deref(), &options)?;
+            if let Some(info) = &contract.source.debug_info {
+                for warning in &info.warnings {
+                    write_stderr(&format!("warning: {warning}"));
+                }
+            }
             let yaml = contract.to_yaml()?;
             match output {
                 Some(output) => {
@@ -208,7 +255,7 @@ fn run() -> Result<u8> {
                     };
                     let layouts = kawim::contract_layout_coverage(&contract);
                     let noexcept = kawim::contract_noexcept_coverage(&contract);
-                    eprintln!(
+                    write_stderr(&format!(
                         "wrote contract for {} symbol(s) to {}; signatures for {}/{} exported functions; layouts {}/{} aggregates resolved; noexcept recorded for {}/{}{}",
                         contract.symbols.len(),
                         output.display(),
@@ -219,7 +266,7 @@ fn run() -> Result<u8> {
                         noexcept.signatures,
                         noexcept.functions,
                         debug_note
-                    );
+                    ));
                 }
                 None => write_stdout(&yaml)?,
             }
@@ -233,6 +280,8 @@ fn run() -> Result<u8> {
             pdb,
             strict_signatures,
             min_signature_coverage,
+            public_types,
+            suppressed_types,
         } => {
             let min_signature_coverage = match min_signature_coverage {
                 None => None,
@@ -244,11 +293,28 @@ fn run() -> Result<u8> {
                     },
                 )?),
             };
-            let options = kawim::ExtractOptions { debug_info, pdb };
+            let options = kawim::ExtractOptions {
+                debug_info,
+                pdb,
+                public_types: Vec::new(),
+                suppressed_types: Vec::new(),
+            };
             let verify_options = kawim::VerifyOptions {
                 strict_signatures,
                 min_signature_coverage,
+                public_types,
+                suppressed_types,
             };
+            if let Ok(metadata) = std::fs::metadata(&against) {
+                if metadata.len() > kawim::MAX_CONTRACT_BYTES as u64 {
+                    anyhow::bail!(
+                        "contract '{}' is too large: {} bytes (limit {})",
+                        against.display(),
+                        metadata.len(),
+                        kawim::MAX_CONTRACT_BYTES
+                    );
+                }
+            }
             let yaml = std::fs::read_to_string(&against)
                 .with_context(|| format!("cannot read contract '{}'", against.display()))?;
             let contract = kawim::parse_contract(&yaml)
@@ -272,7 +338,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("error: {err:#}");
+            write_stderr(&format!("error: {err:#}"));
             ExitCode::FAILURE
         }
     }

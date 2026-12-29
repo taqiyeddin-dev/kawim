@@ -350,6 +350,7 @@ fn identity_verification_hard_errors() {
     let options = ExtractOptions {
         debug_info: None,
         pdb: Some(fixture("pe_cpp_o2.pdb")),
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("pe_c_o2.dll"), None, &options).unwrap_err();
     let err = format!("{err:#}");
@@ -380,6 +381,7 @@ fn identity_verification_hard_errors() {
     let options = ExtractOptions {
         debug_info: None,
         pdb: Some(fixture("pe_c_o2.pdb")),
+        ..Default::default()
     };
     let contract = extract_with_options(&dir.join("pe_c_o2.dll"), None, &options).unwrap();
     assert_eq!(kawim::contract_coverage(&contract).signatures, 10);
@@ -404,6 +406,7 @@ fn identity_verification_hard_errors() {
     let options = ExtractOptions {
         debug_info: None,
         pdb: Some(fixture("pe_c_o2.pdb")),
+        ..Default::default()
     };
     let err = extract_with_options(&dir.join("aged.dll"), None, &options).unwrap_err();
     let err = format!("{err:#}");
@@ -426,6 +429,7 @@ fn wrong_flag_errors_are_clean() {
     let options = ExtractOptions {
         debug_info: None,
         pdb: Some(fixture("pe_c_o2.pdb")),
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("c_clang_o2.so"), None, &options).unwrap_err();
     let err = format!("{err:#}");
@@ -435,6 +439,7 @@ fn wrong_flag_errors_are_clean() {
     let options = ExtractOptions {
         debug_info: Some(fixture("c_clang_o2.so")),
         pdb: None,
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("pe_c_o2.dll"), None, &options).unwrap_err();
     let err = format!("{err:#}");
@@ -444,6 +449,7 @@ fn wrong_flag_errors_are_clean() {
     let options = ExtractOptions {
         debug_info: Some(fixture("c_clang_o2.so")),
         pdb: Some(fixture("pe_c_o2.pdb")),
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("pe_c_o2.dll"), None, &options).unwrap_err();
     let err = format!("{err:#}");
@@ -465,7 +471,12 @@ fn breakage_and_rename_classification_on_pe() {
     // Parameter rename and typedef rename (invisible from PDB, ABI
     // unchanged) are compatible, never breaking.
     for renamed in ["pe_param_rename.dll", "pe_typedef_rename.dll"] {
-        let new = extract(&fixture(renamed), None).unwrap();
+        let mut new = extract(&fixture(renamed), None).unwrap();
+        // Fixtures are separate DLL files, so each embeds its own
+        // export-directory name; this test judges signature
+        // classification of the same library, and a DLL rename
+        // is separately breaking (library_name_changed).
+        new.source.library_name = base.source.library_name.clone();
         let report = compare_contracts(&base, &new);
         assert!(!report.has_breaking(), "{renamed}: {report:?}");
         assert_eq!(report.summary.breaking, 0, "{renamed}");
@@ -496,6 +507,7 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
         &VerifyOptions {
             strict_signatures: true,
             min_signature_coverage: None,
+            ..Default::default()
         },
     );
     assert!(report.has_breaking(), "{report:?}");
@@ -510,6 +522,7 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
             &VerifyOptions {
                 strict_signatures: false,
                 min_signature_coverage: Some(threshold),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -524,6 +537,7 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
         &VerifyOptions {
             strict_signatures: false,
             min_signature_coverage: Some(100),
+            ..Default::default()
         },
     );
     assert!(report.coverage_gate.unwrap().passed);
@@ -599,6 +613,7 @@ fn hostile_pdb_inputs_are_clean_errors() {
             &ExtractOptions {
                 debug_info: None,
                 pdb: Some(path),
+                ..Default::default()
             },
         )
         .map_err(|e| format!("{e:#}"))
@@ -629,6 +644,7 @@ fn hostile_pdb_inputs_are_clean_errors() {
         &ExtractOptions {
             debug_info: None,
             pdb: Some(dir.join("does-not-exist.pdb")),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -651,6 +667,7 @@ fn hostile_pdb_inputs_are_clean_errors() {
         &ExtractOptions {
             debug_info: None,
             pdb: Some(fixture("pe_c_o2.pdb")),
+            ..Default::default()
         },
     )
     .unwrap_err();

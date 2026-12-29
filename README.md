@@ -6,8 +6,10 @@ kawim is a behavioral contract diffing tool for closed-source binaries.
 
 A checksum tells you a vendor's library *changed*. kawim aims to tell you
 *what* changed in its public behavior — which exported functions appeared
-or disappeared, which constants moved, and eventually which changes are
-compatible, suspicious, or breaking — without needing the source code.
+or disappeared, which constants moved, and which changes are compatible,
+suspicious, or breaking — without needing the source code.
+Classification shipped in v0.2.0 and has since gained signature,
+struct-layout, and const-direction diffing (below).
 
 ## Installation
 
@@ -19,6 +21,13 @@ verify it against the release's `SHA256SUMS` file, extract it, and put
 the `kawim` binary on your `PATH`. Release archives are built by
 GitHub Actions for Linux (x86_64), Windows (x86_64), and macOS
 (Apple Silicon and Intel).
+
+Note: the v0.5.1 GitHub Release currently contains only source
+archives — its macOS arm64 build repeatedly failed to acquire a
+runner, so the platform archives and `SHA256SUMS` are missing
+pending a successful re-run (noted in the release notes). For
+v0.5.1 use `cargo install kawim`; pre-built archives are available
+for v0.5.0 and earlier.
 
 ### Cargo
 
@@ -60,9 +69,18 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.5.1 (published) (inspect + extract + verify + DWARF/PDB signatures + struct layout + strict verify)
+## Status: v0.6.0
 
-Published on GitHub Releases and crates.io (`cargo install kawim`).
+v0.6.0 (reachability-tier layout classification, loud extraction
+caps, const-direction classification, library-identity comparison,
+audit fixes, schema v4) is published on crates.io
+(`cargo install kawim`). v0.5.1 was a documentation-status
+corrective release; its GitHub Release has only source archives
+(see Installation). v0.5.0 and earlier are published with full
+platform archives. Two known gaps remain open in v0.6.0: removing
+`noexcept` is not detected (coverage `noexcept recorded for
+0/N`), and immediate constants are x86/x86-64 only — ARM64
+constants are designed, not implemented.
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
@@ -75,15 +93,16 @@ present — function signature extraction and ABI-level diffing. Deeper analysis
   GNU symbol versions on ELF. `--signatures` adds function
   signatures (DWARF on ELF/Mach-O, PDB on PE) and coverage.
 - `kawim extract <file>` writes a deterministic **YAML behavioral
-  contract** (schema v3): per symbol, its kind, binding, GNU
+  contract** (schema v4): per symbol, its kind, binding, GNU
   version, size, immediate constants from x86/x86-64 disassembly,
   and its signature when debug info exists; plus layouts of
   aggregates reachable from those signatures.
 - `kawim verify <new-file> --against <contract.yaml>` compares a newer
   binary against a contract and classifies every change as
-  **breaking**, **suspicious**, or **compatible**. Schema v1/v2
+  **breaking**, **suspicious**, or **compatible**. Schema v1–v3
   contracts remain readable (layout/noexcept diffing is skipped
-  for them and the report says so).
+  for v1/v2, reduced tiers are disclosed for v3, and the report
+  says so).
 
 Signatures come from DWARF on ELF/Mach-O — embedded `.debug_*`,
 `__DWARF` sections / `.dSYM` bundles (auto-discovered next to the
@@ -111,10 +130,31 @@ error. Identical unresolved type text remains "no change" even in
 strict mode — a documented blind spot that avoids false positives
 on opaque types. Struct/class/union layouts reachable from exported signatures are
 diffed (member offsets, bitfields, bases, vtable slot order):
-inserting a field is breaking even when the signature is unchanged,
-appending inside existing padding is compatible, and appending a
-field that grows the aggregate is breaking for by-value use and
-suspicious for pointer-only use. `noexcept` is recorded as a
+inserting a field is breaking even when the signature is unchanged
+for by-value and otherwise observable aggregates, suspicious for
+aggregates named only behind a pointer with no public-visibility
+signal, and a compatible internal note for aggregates reached
+only transitively through other aggregates' pointer members
+(internal by construction). Appending inside existing padding is
+compatible; appending a field that grows the aggregate follows
+the same tiers. `--public-type <name>` and `--suppress-type
+<name>` (repeatable, on `extract` and `verify`) let the library
+maintainer declare visibility explicitly; `--public-type` also
+force-collects a type no exported signature names (the `void*`
+ABI surface), and an allowlist entry matching nothing warns
+explicitly instead of silently doing nothing. The contract
+records the library identity (`DT_SONAME` / DLL name / install
+name); changing or removing it is breaking, and verifying a
+binary of a different format or architecture than the contract
+is an explicit error. A typedef retarget behind an unchanged
+name (`typedef int handle_t` -> `typedef long handle_t`) is
+breaking; only an aggregate tag rename behind a typedef is
+compatible. Const-only signature
+changes are classified by direction: widening const is compatible,
+narrowing const is suspicious, never breaking on its own.
+Extraction caps are loud: any truncation is a warning in the
+contract and the verify report, suspicious by default and breaking
+under `--strict-signatures`. `noexcept` is recorded as a
 tri-state, but DWARF/PDB as produced by gcc/clang/clang-cl do not
 encode it, so coverage normally reads `noexcept recorded for 0/N`
 and a noexcept-only change is not detected — kawim reports that it
@@ -145,7 +185,8 @@ kawim inspect foo.dll --signatures --pdb foo.pdb
 # Extract a behavioral contract from the version you ship today
 kawim extract libfoo.so --output foo.contract.yaml
 
-# With separate debug info (ELF debug file or .dSYM bundle)
+# With separate debug info (ELF debug file or .dSYM bundle;
+# identity-verified by build-id / debuglink CRC / UUID)
 kawim extract libfoo.so --debug-info libfoo.so.debug --output foo.contract.yaml
 kawim extract libfoo.dylib --debug-info libfoo.dylib.dSYM --output foo.contract.yaml
 
@@ -156,6 +197,14 @@ kawim extract foo.dll --pdb foo.pdb --output foo.contract.yaml
 kawim verify libfoo_v2.so --against foo.contract.yaml
 kawim verify libfoo_v2.so --against foo.contract.yaml --format markdown
 kawim verify libfoo_v2.so --against foo.contract.yaml --format json
+
+# CI gate: unverifiable signatures/layouts and extraction
+# truncations count as breaking; require 95% signature coverage
+kawim verify libfoo_v2.so --against foo.contract.yaml --strict-signatures --min-signature-coverage 95
+
+# Declare visibility explicitly (repeatable, on extract and verify);
+# --public-type also force-collects a type reached only via void*
+kawim extract libfoo.so --public-type ApiRoutines --suppress-type InternalState --output foo.contract.yaml
 ```
 
 ### inspect
@@ -200,23 +249,39 @@ the default version (`@@`) from compatibility versions (`@`). `arch` is
 set only for fat Mach-O binaries. Version-definition symbols (e.g. an ABS
 symbol named `GLIBC_2.10`) are reported with kind `version`.
 
-### extract: the contract (schema v3)
+### extract: the contract (schema v4)
 
 Contracts are deterministic — no timestamps, no absolute paths
 (basename only) — so they diff cleanly in git:
 
 ```yaml
-schema_version: 3
+# kawim behavioral contract (schema v4)
+# Deterministic snapshot of a binary's exported interface.
+# Verify a newer binary with: kawim verify <file> --against <this file>
+schema_version: 4
 tool: kawim
-tool_version: 0.5.0
+tool_version: 0.6.0
 source:
   file: libz.so.1
   format: ELF
+  library_name: libz.so.1
   debug_info:
     kind: dwarf
     origin: embedded
     signatures: 102
     functions: 102
+    noexcept_known: 0
+    aggregates: 3
+    layouts_resolved: 3
+    layouts_unresolved_pointer_only: 0
+    layouts_unresolved_by_value: 0
+    layouts_by_value_resolved: 3
+    layouts_by_value_unresolved: 0
+    layouts_direct_pointer_resolved: 0
+    layouts_direct_pointer_unresolved: 0
+    layouts_transitive_resolved: 0
+    layouts_transitive_unresolved: 0
+    # warnings: [...]  (only when extraction hit a cap)
 symbols:
 - name: adler32_combine
   kind: function
@@ -244,6 +309,25 @@ symbols:
     # ...
     variadic: false
     calling_convention: null
+    noexcept: null
+aggregates:
+- name: struct z_stream_s
+  kind: struct
+  size: 112
+  reachability: direct_pointer
+  public_signal: true
+  public_signal_reason: declared in public header zlib.h
+  decl_file: zlib.h
+  resolved: true
+  members:
+  - name: next_in
+    type: unsigned char*
+    declared_type: Bytef*
+    resolved: true
+    offset: 0
+    access: public
+  # ...
+# public_types: [...] / suppressed_types: [...] appear only when declared
 ```
 
 Per symbol: `name`, `kind`, `binding`, `version` (omitted when
@@ -255,15 +339,24 @@ records its source and match method, containing class, return type
 and parameters as both resolved canonical types (`type`, used for
 comparison) and declared types (`declared_type`, typedef names and
 `restrict` preserved, used for display), an explicit `resolved`
-flag per type, and the variadic flag. The `source.debug_info` block
-records provenance (`embedded`, `external-file`, `dsym`, `sibling`,
-or `none`)
-and signature coverage. Contract files are written atomically.
+flag per type, the variadic flag, calling convention, and the
+`noexcept` tri-state. `source.library_name` records the library
+identity (SONAME / DLL name / install name) when the binary states
+one. The `source.debug_info` block records provenance (`embedded`,
+`external-file`, `dsym`, `sibling`, or `none`), signature/layout/
+noexcept coverage, and extraction `warnings` when a cap bound.
+Top-level `aggregates` records reachable layouts with reachability
+tier, public-visibility signal and its recorded reason, declaration
+file basename, and members; `public_types`/`suppressed_types`
+record maintainer declarations when given. Contract files are written atomically.
 Trivial immediates (magnitude <= 255, and all-ones masks like
 `0xffffffff`) are excluded as noise; memory displacements are excluded
 because they are mostly layout addresses. At most 64 constants are
-kept per symbol (smallest values after sorting). Object/version
-symbols and non-x86 architectures record `constants: []`.
+kept per symbol (smallest values after sorting); hitting any
+constants cap records an extraction warning instead of evicting
+silently. Object/version symbols record `constants: []`; non-x86
+architectures record `constants: []` plus an explicit warning that
+constants diffing is unavailable for that architecture.
 
 `--filter <text>` extracts a subset for inspection; extract the full
 contract for `verify`, or unfiltered symbols will report as added.
@@ -276,9 +369,16 @@ changes between innocent rebuilds are not behavior changes.
 
 | Severity | Changes |
 |---|---|
-| **breaking** | symbol removed; kind changed; default GNU version (`@@`) removed/changed; signature changed (parameter count, variadic, calling convention, class, or a type where both declared and canonical types differ and both sides resolved) |
-| **suspicious** | size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type) |
-| **compatible** | symbol added; constants only added; signature newly available; parameter or typedef renamed; restrict-only or internal-tag-name changes |
+| **breaking** | symbol removed; kind changed; default GNU version (`@@`) removed/changed; library identity (SONAME/DLL name/install name) changed or removed; typedef retarget behind an unchanged name; signature changed (parameter count, variadic, calling convention, class, or a type where both declared and canonical types differ and both sides resolved); layout change (insert/remove/reorder/offset/type) in a by-value or public-signal aggregate; `noexcept` true→false where recorded |
+| **suspicious** | object size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type); layout change in a direct-pointer aggregate with no public-visibility signal; const narrowing; extraction truncation/cap warning; layout resolved in contract but unresolved in new binary; `noexcept` known→unknown |
+| **compatible** | symbol added; constants only added; function size changed (not ABI); signature newly available; parameter or typedef renamed; restrict-only or internal-tag-name changes; const widening; field appended inside existing padding; transitive-aggregate layout change (internal note); unmatched `--public-type`/`--suppress-type` entry (explicit warning) |
+
+Under `--strict-signatures`, suspicious layout/truncation/
+unverifiable findings are promoted to breaking (transitive layout
+to suspicious). `noexcept` is normally `null` on both sides (0/N
+coverage), so a noexcept-only change produces no finding at all —
+see Status. Anonymous aggregates are never breaking alone, strict
+included.
 
 Signature comparison never guesses: identical type text is no
 change even when unresolved, and any other difference involving an
@@ -297,7 +397,7 @@ SUSPICIOUS (0)
 
 COMPATIBLE (0)
 
-Summary: 0 breaking, 0 suspicious, 0 compatible, 102 unchanged
+Summary: 0 breaking, 0 suspicious, 0 compatible, 102 unchanged symbol group(s), 3 unchanged aggregate(s)
 Result: OK (no breaking changes)
 ```
 
@@ -317,14 +417,21 @@ unsupported contract schema version).
 5. **PDB signatures** — PE debug info with exact GUID/age checking.
    ✅ (v0.4.0, published)
 6. **Struct layout diffing + noexcept tri-state** — schema v3. ✅ (v0.5.0, published)
-7. **Split DWARF, ARM64 constants.**
-8. **Deeper analysis (optional)** — symbolic execution, guided
+7. **Validation/audit fixes** — reachability tiers, loud caps,
+   const direction, library identity, schema v4. ✅ (v0.6.0,
+   published)
+8. **Split DWARF, ARM64 constants** — designed, not implemented.
+9. **Deeper analysis (optional)** — symbolic execution, guided
    fuzzing witnesses.
-9. **Distribution** — GitHub Releases, Homebrew, winget/Scoop, crates.io.
+10. **Distribution** — GitHub Releases ✅, crates.io ✅ (v0.5.1
+    archives pending, see Installation); Homebrew, winget/Scoop
+    planned.
 
 See [PLAN.md](PLAN.md) for the full plan and [CHANGELOG.md](CHANGELOG.md)
 for release notes.
 
 ## License
 
-MIT OR Apache-2.0
+MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT)
+and [LICENSE-APACHE](LICENSE-APACHE).
+Copyright (c) Taqiyeddin Maatlia.

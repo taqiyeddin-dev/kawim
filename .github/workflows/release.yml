@@ -12,8 +12,19 @@ permissions:
   contents: read
 
 jobs:
+  # Three-platform gate: no archive is built (and therefore no
+  # release published) unless Linux, Windows, and macOS CI all
+  # actually run and succeed. A failed/cancelled/skipped platform
+  # blocks the build jobs below via `needs:`.
+  test:
+    name: test (three platforms)
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: build (${{ matrix.target }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,9 +45,11 @@ jobs:
             target: x86_64-apple-darwin
             archive_ext: tar.gz
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Verify tag matches Cargo.toml version
         shell: bash
@@ -78,7 +91,7 @@ jobs:
           rm -rf "${name}"
           ls -l
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: kawim-${{ matrix.target }}
           path: dist/*
@@ -91,9 +104,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
           merge-multiple: true

@@ -15,6 +15,7 @@ pub(crate) type SignatureMap = BTreeMap<(String, Option<String>), Signature>;
 
 /// One function parameter in a signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Parameter {
     /// Parameter name as recorded in debug info; may be empty.
     /// Names are for readability and are never diffed as breaking.
@@ -33,6 +34,7 @@ pub struct Parameter {
 
 /// A function signature recovered from debug info.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Signature {
     /// "dwarf" or "pdb".
     pub source: String,
@@ -64,6 +66,7 @@ pub struct Signature {
 
 /// One base class of an aggregate layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateBase {
     /// Canonical aggregate name, e.g. `struct Base`.
     pub name: String,
@@ -85,6 +88,7 @@ pub struct AggregateBase {
 
 /// One data member of an aggregate layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateMember {
     pub name: String,
     /// Resolved canonical type, used for comparison.
@@ -106,9 +110,44 @@ pub struct AggregateMember {
     pub access: Option<String>,
 }
 
+/// How strongly an exported signature reaches an aggregate
+/// (schema v4). Ordered: ByValue > DirectPointer > Transitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reachability {
+    Transitive,
+    DirectPointer,
+    ByValue,
+}
+
+impl Reachability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reachability::ByValue => "by_value",
+            Reachability::DirectPointer => "direct_pointer",
+            Reachability::Transitive => "transitive",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "by_value" => Some(Reachability::ByValue),
+            "direct_pointer" => Some(Reachability::DirectPointer),
+            "transitive" => Some(Reachability::Transitive),
+            _ => None,
+        }
+    }
+    /// Crossing one pointer demotes observability one tier.
+    pub fn demote(self) -> Self {
+        match self {
+            Reachability::ByValue => Reachability::DirectPointer,
+            _ => Reachability::Transitive,
+        }
+    }
+}
+
 /// Layout of one aggregate reachable from exported signatures
-/// (schema v3). Keyed by canonical name, as rendered in signatures.
+/// (schema v3; reachability tiers v4). Keyed by canonical name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Aggregate {
     /// Canonical name, e.g. `struct Point`, `class demo::Widget`
     /// is *not* used: the name matches the signature rendering
@@ -123,10 +162,31 @@ pub struct Aggregate {
     /// has no alignment field). Never derived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alignment: Option<u64>,
-    /// True when reachable by value or reference anywhere; false
-    /// when only ever pointed to. Drives the appended-field rule.
-    #[serde(default)]
+    /// Schema v3 usage flag, kept for parsing old contracts;
+    /// not written in v4 (reachability replaces it).
+    #[serde(default, skip_serializing)]
     pub by_value: bool,
+    /// Reachability tier (schema v4): "by_value",
+    /// "direct_pointer", or "transitive". Empty in v3 contracts;
+    /// derived from `by_value` on parse.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reachability: String,
+    /// Public-visibility signal (public header declaration,
+    /// exported data object, or --public-type): a direct_pointer
+    /// aggregate with this flag is observable and its layout
+    /// changes are breaking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_signal: bool,
+    /// Why `public_signal` fired, recorded for auditability
+    /// (audit item 14): e.g. "declared in public header
+    /// tiers_pub.h (include/)", "exported data object",
+    /// "declared with --public-type". Basenames only, no paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_signal_reason: Option<String>,
+    /// Basename of the declaration file when debug info states
+    /// it (DWARF DW_AT_decl_file). Never a full path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl_file: Option<String>,
     /// False: forward declaration, conflicting definitions, or a
     /// hostile-input cap. Unresolved aggregates are never diffed
     /// as if they were empty structs.
@@ -142,6 +202,19 @@ pub struct Aggregate {
 }
 
 impl Aggregate {
+    /// Effective reachability tier, deriving from the v3
+    /// `by_value` flag when the v4 field is absent.
+    pub fn tier(&self) -> Reachability {
+        Reachability::parse(&self.reachability).unwrap_or(if self.by_value {
+            Reachability::ByValue
+        } else {
+            Reachability::DirectPointer
+        })
+    }
+    pub fn set_tier(&mut self, tier: Reachability) {
+        self.reachability = tier.as_str().to_string();
+        self.by_value = tier == Reachability::ByValue;
+    }
     /// Layout fingerprint for internal-tag rename pairing: size,
     /// bases, and member offsets/types, ignoring member names,
     /// access, alignment, and usage. Two aggregates with the same
@@ -175,6 +248,19 @@ pub struct LayoutCoverage {
     pub resolved: usize,
     pub unresolved_pointer_only: usize,
     pub unresolved_by_value: usize,
+    /// Tier split (schema v4): resolved/unresolved per tier.
+    #[serde(default)]
+    pub by_value_resolved: usize,
+    #[serde(default)]
+    pub by_value_unresolved: usize,
+    #[serde(default)]
+    pub direct_pointer_resolved: usize,
+    #[serde(default)]
+    pub direct_pointer_unresolved: usize,
+    #[serde(default)]
+    pub transitive_resolved: usize,
+    #[serde(default)]
+    pub transitive_unresolved: usize,
 }
 
 impl LayoutCoverage {
@@ -184,12 +270,21 @@ impl LayoutCoverage {
             ..Default::default()
         };
         for aggregate in aggregates {
+            let tier = aggregate.tier();
             if aggregate.resolved {
                 coverage.resolved += 1;
-            } else if aggregate.by_value {
+            } else if tier == Reachability::ByValue {
                 coverage.unresolved_by_value += 1;
             } else {
                 coverage.unresolved_pointer_only += 1;
+            }
+            match (tier, aggregate.resolved) {
+                (Reachability::ByValue, true) => coverage.by_value_resolved += 1,
+                (Reachability::ByValue, false) => coverage.by_value_unresolved += 1,
+                (Reachability::DirectPointer, true) => coverage.direct_pointer_resolved += 1,
+                (Reachability::DirectPointer, false) => coverage.direct_pointer_unresolved += 1,
+                (Reachability::Transitive, true) => coverage.transitive_resolved += 1,
+                (Reachability::Transitive, false) => coverage.transitive_unresolved += 1,
             }
         }
         coverage
@@ -214,6 +309,7 @@ impl Signature {
 
 /// Debug-info provenance and signature coverage for a contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DebugInfoSummary {
     /// "none", "dwarf", or "pdb".
     pub kind: String,
@@ -237,6 +333,24 @@ pub struct DebugInfoSummary {
     pub layouts_unresolved_pointer_only: usize,
     #[serde(default)]
     pub layouts_unresolved_by_value: usize,
+    /// Tier-split layout counts (schema v4).
+    #[serde(default)]
+    pub layouts_by_value_resolved: usize,
+    #[serde(default)]
+    pub layouts_by_value_unresolved: usize,
+    #[serde(default)]
+    pub layouts_direct_pointer_resolved: usize,
+    #[serde(default)]
+    pub layouts_direct_pointer_unresolved: usize,
+    #[serde(default)]
+    pub layouts_transitive_resolved: usize,
+    #[serde(default)]
+    pub layouts_transitive_unresolved: usize,
+    /// Extraction warnings (schema v4): truncations and caps that
+    /// bound on this input. Never silent; see
+    /// docs/design-validation-fixes.md section 2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl DebugInfoSummary {
@@ -251,6 +365,13 @@ impl DebugInfoSummary {
             layouts_resolved: 0,
             layouts_unresolved_pointer_only: 0,
             layouts_unresolved_by_value: 0,
+            layouts_by_value_resolved: 0,
+            layouts_by_value_unresolved: 0,
+            layouts_direct_pointer_resolved: 0,
+            layouts_direct_pointer_unresolved: 0,
+            layouts_transitive_resolved: 0,
+            layouts_transitive_unresolved: 0,
+            warnings: Vec::new(),
         }
     }
 }

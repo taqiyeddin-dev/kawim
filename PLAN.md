@@ -57,8 +57,13 @@ goblin; CI runs on Linux, Windows, and macOS.
   Mach-O segments. Non-x86/object/version symbols record no constants.
 - DWARF signatures landed in v0.3.0 (schema v2, see Phase 4b);
   PDB signatures in v0.4.0 (Phase 4d, published); struct layouts +
-  noexcept tri-state in v0.5.0 (Phase 4e, implemented locally, not
-  yet published). Still open: split DWARF and constants for ARM64. Design:
+  noexcept tri-state in v0.5.0 (Phase 4e, published); v0.5.1 was a
+  docs-status corrective release (crates.io; GitHub Release
+  platform archives pending — see Phase 6); validation/audit fixes
+  published as v0.6.0 (Phase 4f).
+  Still open: split DWARF and constants for ARM64 (designed, not
+  implemented); noexcept remains unaddressed (0/N coverage).
+  Design:
   [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
 ### Phase 4 — Verify & diff ✅ (v0.2.0)
@@ -68,11 +73,13 @@ goblin; CI runs on Linux, Windows, and macOS.
   changed), compatible (symbol/constants added). Address-only changes
   ignored.
 - Exit codes for CI: 0 = ok, 2 = breaking, 1 = error.
-- Still open: diffing two real versions of one library at scale
-  (e.g. OpenSSL 1.1 vs 3.0) and tuning classification against human
-  judgment.
+- Done 2026-12-28: independent validation on OpenSSL/SQLite/zlib
+  version pairs (symbol layer exact, known ABI break caught;
+  compatible upgrades initially exited BREAKING — fixed locally in
+  v0.6.0, Phase 4f). Still open: suspicious-noise volume on large
+  libraries.
 
-### Phase 4b — DWARF signatures ✅ (v0.3.0, local; publishing after review + green CI)
+### Phase 4b — DWARF signatures ✅ (v0.3.0, published)
 - Contract schema v2 (`verify` still accepts v1): per-symbol
   signature with source/match provenance, class, return and
   parameter types as resolved canonical + declared strings with
@@ -92,7 +99,7 @@ goblin; CI runs on Linux, Windows, and macOS.
 - Still open at the time: PDB (landed in Phase 4d), split DWARF,
   ARM64 constants, struct layout diffing.
 
-### Phase 4c — Strict verify ✅ (v0.3.1, local; publishing after review + green CI)
+### Phase 4c — Strict verify ✅ (v0.3.1, published)
 - Opt-in `--strict-signatures` on `verify`: signature findings that
   are unverifiable (stripped new binary, unresolved differing types)
   become breaking with exit 2, clearly marked as strict-reclassified
@@ -117,10 +124,11 @@ goblin; CI runs on Linux, Windows, and macOS.
   1190/1190 signed, cross-format ELF-vs-PE canonical equality
   modulo enumerated data-model differences) → implementation.
   Merge only on green CI on Linux, Windows, and macOS (Windows CI
-  regenerates MSVC fixtures; skip is a failure). MSVC record
-  shapes, OMAP on a real MSVC optimized DLL, incremental-link age
-  pairs, and OpenSSL Windows coverage remain unverified until that
-  CI runs. Design:
+  regenerates MSVC fixtures; skip is a failure). That CI has run
+  (PR #9 merged on Linux/Windows/macOS success including MSVC
+  fixture regeneration). Still unverified: OMAP on a real MSVC
+  optimized DLL, incremental-link age pairs, and OpenSSL Windows
+  coverage. Design:
   [docs/design-pdb-signatures.md](docs/design-pdb-signatures.md).
 
 ### Phase 4e — Struct layout, noexcept, ARM64 constants (layout+noexcept published as v0.5.0; ARM64 constants designed, not implemented)
@@ -139,10 +147,40 @@ goblin; CI runs on Linux, Windows, and macOS.
   add/cmp/logical immediates, unrelocated literal pools; adrp
   address materialization excluded), spike-gated against
   llvm-objdump; no schema change.
-- Sequencing: v0.5.0 layout+noexcept (schema v3) implemented
-  locally after design → spike → implementation; ARM64 constants
-  separately, not in v0.5.0. Publishing awaits explicit approval
-  and Linux/Windows/macOS CI.
+- Sequencing as shipped: v0.5.0 layout+noexcept (schema v3)
+  published; v0.5.1 docs-status corrective release; ARM64
+  constants still designed-only, not implemented, and not in
+  v0.6.0 — a later release. noexcept removal still verifies OK at
+  0/N coverage; that gap is unaddressed, not fixed by the
+  tri-state recording.
+
+### Phase 4f — Validation fixes ✅ (v0.6.0, published)
+- Independent validation 2026-12-28 (OpenSSL/SQLite/zlib version
+  pairs): symbol layer exact, known ABI break caught, but every
+  compatible upgrade with debug info exited BREAKING from internal
+  aggregate layouts behind opaque pointers; silent DWARF tail
+  cutoff on large single CU (root-cause: `children_of` 4096-child
+  cap truncates CU root walk); const-only signature changes
+  classified breaking.
+- Design: [docs/design-validation-fixes.md](docs/design-validation-fixes.md)
+  — reachability tiers (by_value / direct_pointer / transitive)
+  with public-visibility signals and allowlist/suppression,
+  loud caps (never silent truncation), const direction table,
+  schema v4. Revalidation on the same library pairs is the
+  acceptance gate: compatible upgrades exit 0 with debug info,
+  OpenSSL 1.1.1→3.0 still breaking. Implemented locally
+  2026-12-28 and the gate passes on those pairs; published as
+  v0.6.0 after Linux/Windows/macOS CI.
+  noexcept remains out of scope: removing it still verifies OK
+  with zero recorded coverage (0/N), unchanged by v0.6.0.
+- v0.6.0 additionally carries audit fixes: publish
+  workflows gated on three-platform CI, library identity
+  (SONAME/DLL name/install name) recorded and compared, DWARF
+  typedef-retarget breaking, `--public-type` force-collect with
+  unmatched-entry warnings, external DWARF identity verification,
+  bounded cyclic-DWARF handling, loud constants caps, qualified
+  namespace aggregate names, split-DWARF/debuglink/zstd warnings,
+  and contract-parse bounds.
 
 ### Phase 5 — Deeper analysis (optional, planned)
 - Symbolic execution (angr) for preconditions on selected functions.
@@ -155,10 +193,17 @@ GitHub Releases with per-platform binaries + SHA256: the release
 workflow (`.github/workflows/release.yml`) is in place — pushing
 a `v*` tag builds and tests on Linux x86_64, Windows x86_64, and
 macOS arm64 + Intel, then publishes archives and `SHA256SUMS` with
-notes from CHANGELOG. The first tag/release and the crates.io publish
-have **not** happened yet; they wait for user review. Homebrew tap and
-winget/Scoop remain planned. No paid code signing initially; open
-source + checksums are the trust story.
+notes from CHANGELOG. Releases through v0.5.0 are published with
+per-platform archives and `SHA256SUMS` on GitHub Releases and on
+crates.io. v0.5.1 is published on crates.io, but its GitHub
+Release currently carries only the source archives: the macOS
+arm64 build repeatedly failed to acquire a runner, so the four
+platform archives and `SHA256SUMS` are still missing pending a
+successful re-run (noted in the release notes). Until then,
+install v0.5.1 with `cargo install kawim` or use the v0.5.0
+archives. Homebrew tap and winget/Scoop remain planned. No paid
+code signing initially; open source + checksums are the trust
+story.
 
 ### Phase 7 — Funding (parallel, after MVP)
 NLnet/NGI Zero grant application (open tooling for supply-chain binary
