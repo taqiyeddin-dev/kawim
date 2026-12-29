@@ -2,6 +2,7 @@
 //! items 8-27). Each test was written to fail before its fix.
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use kawim::{
@@ -14,6 +15,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[cfg(any(target_os = "linux", unix))]
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("kawim-audit-major-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
