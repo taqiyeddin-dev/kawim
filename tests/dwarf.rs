@@ -288,6 +288,7 @@ fn compressed_and_external_dwarf() {
     let options = ExtractOptions {
         debug_info: Some(debug_file),
         pdb: None,
+        ..Default::default()
     };
     let contract = extract_with_options(&stripped, None, &options).unwrap();
     assert_eq!(kawim::contract_coverage(&contract).signatures, 10);
@@ -381,7 +382,7 @@ symbols:
 fn v2_contract_round_trip_and_determinism() {
     let contract = extract(&fixture("c_gcc_o2.so"), None).unwrap();
     let yaml = contract.to_yaml().unwrap();
-    assert!(yaml.contains("schema_version: 3"));
+    assert!(yaml.contains("schema_version: 4"));
     let parsed = parse_contract(&yaml).unwrap();
     assert_eq!(parsed, contract);
     assert_eq!(parsed.to_yaml().unwrap(), yaml, "byte-identical round trip");
@@ -403,6 +404,7 @@ fn macho_dsym_auto_discovery_and_explicit() {
     let options = ExtractOptions {
         debug_info: Some(fixture("macho/libf.dylib.dSYM")),
         pdb: None,
+        ..Default::default()
     };
     let contract = extract_with_options(&dylib, None, &options).unwrap();
     assert_eq!(kawim::contract_coverage(&contract).signatures, 2);
@@ -414,6 +416,7 @@ fn macho_dsym_auto_discovery_and_explicit() {
             "macho/libf.dylib.dSYM/Contents/Resources/DWARF/libf.dylib",
         )),
         pdb: None,
+        ..Default::default()
     };
     let contract = extract_with_options(&dylib, None, &options).unwrap();
     assert_eq!(kawim::contract_coverage(&contract).signatures, 2);
@@ -429,6 +432,7 @@ fn hostile_debug_inputs_are_clean_errors() {
     let options = ExtractOptions {
         debug_info: Some(fixture("does-not-exist.dSYM")),
         pdb: None,
+        ..Default::default()
     };
     assert!(extract_with_options(&fixture("c_gcc_o2.so"), None, &options).is_err());
 
@@ -436,6 +440,7 @@ fn hostile_debug_inputs_are_clean_errors() {
     let options = ExtractOptions {
         debug_info: Some(fixture("libfoo.dwp")),
         pdb: None,
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("c_gcc_o2.so"), None, &options).unwrap_err();
     assert!(format!("{err:#}").contains("split DWARF"), "{err:#}");
@@ -444,6 +449,7 @@ fn hostile_debug_inputs_are_clean_errors() {
     let options = ExtractOptions {
         debug_info: None,
         pdb: Some(fixture("libfoo.pdb")),
+        ..Default::default()
     };
     let err = extract_with_options(&fixture("c_gcc_o2.so"), None, &options).unwrap_err();
     assert!(format!("{err:#}").contains("PDB"), "{err:#}");
@@ -727,4 +733,396 @@ fn strict_verify_cli_exit_codes_and_formats() {
     assert_eq!(out.status.code(), Some(1));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Audit items 1 + 5: hostile cyclic DWARF, external debug identity.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_debug_build_id_mismatch_is_hard_error() {
+    // Matching build-id: stripped binary + its own debug file.
+    let options = ExtractOptions {
+        debug_info: Some(fixture("c_gcc_o2.so")),
+        ..Default::default()
+    };
+    let contract = extract_with_options(&fixture("c_stripped.so"), None, &options).unwrap();
+    assert_eq!(kawim::contract_coverage(&contract).signatures, 10);
+    assert!(
+        contract
+            .source
+            .debug_info
+            .as_ref()
+            .unwrap()
+            .warnings
+            .iter()
+            .all(|w| !w.contains("identity")),
+        "matching build-id must not warn: {:?}",
+        contract.source.debug_info.as_ref().unwrap().warnings
+    );
+
+    // Mismatched build-id: clang build's DWARF on the gcc binary.
+    let options = ExtractOptions {
+        debug_info: Some(fixture("c_clang_o2.so")),
+        ..Default::default()
+    };
+    let err = extract_with_options(&fixture("c_stripped.so"), None, &options).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("build-id"), "{msg}");
+    assert!(
+        msg.contains("21d8a04495cab05e70f8fe882d946170c50ca658"),
+        "names binary identity: {msg}"
+    );
+    assert!(
+        msg.contains("d35af285748ec3df72cfe0c354e01050cf7bef82"),
+        "names debug identity: {msg}"
+    );
+}
+
+#[test]
+fn external_debug_arch_mismatch_is_hard_error() {
+    let options = ExtractOptions {
+        debug_info: Some(fixture("c_clang_arm64.so")),
+        ..Default::default()
+    };
+    let err = extract_with_options(&fixture("c_stripped.so"), None, &options).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("arm64") && msg.contains("x86_64"), "{msg}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn debuglink_crc_and_unverifiable_identity() {
+    let dir = std::env::temp_dir().join(format!("kawim-dwarf-id-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let full = dir.join("lib.so");
+    let debug_file = dir.join("lib.so.debug");
+    let stripped = dir.join("lib-stripped.so");
+    assert!(Command::new("gcc")
+        .args(["-g", "-O2", "-fPIC", "-shared", "-Wl,--build-id=none"])
+        .arg(fixture("fixture.c"))
+        .arg("-o")
+        .arg(&full)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("objcopy")
+        .arg("--only-keep-debug")
+        .arg(&full)
+        .arg(&debug_file)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::copy(&full, &stripped).unwrap();
+    assert!(Command::new("objcopy")
+        .arg("--strip-all")
+        .arg(format!("--add-gnu-debuglink={}", debug_file.display()))
+        .arg(&stripped)
+        .status()
+        .unwrap()
+        .success());
+
+    // Matching debuglink CRC (no build-id anywhere): verified, no
+    // identity warning.
+    let options = ExtractOptions {
+        debug_info: Some(debug_file.clone()),
+        ..Default::default()
+    };
+    let contract = extract_with_options(&stripped, None, &options).unwrap();
+    assert_eq!(kawim::contract_coverage(&contract).signatures, 10);
+    assert!(
+        contract
+            .source
+            .debug_info
+            .as_ref()
+            .unwrap()
+            .warnings
+            .iter()
+            .all(|w| !w.contains("identity")),
+        "CRC-verified identity must not warn: {:?}",
+        contract.source.debug_info.as_ref().unwrap().warnings
+    );
+
+    // Corrupt one byte of the debug file: CRC mismatch hard error.
+    let mut bytes = std::fs::read(&debug_file).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    let corrupt = dir.join("corrupt.debug");
+    std::fs::write(&corrupt, &bytes).unwrap();
+    let options = ExtractOptions {
+        debug_info: Some(corrupt),
+        ..Default::default()
+    };
+    let err = extract_with_options(&stripped, None, &options).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("debuglink") && msg.contains("CRC"), "{msg}");
+
+    // No build-id and no debuglink: explicit unverifiable warning,
+    // never silent.
+    let plain = dir.join("plain.so");
+    std::fs::copy(&full, &plain).unwrap();
+    assert!(Command::new("strip")
+        .arg(&plain)
+        .status()
+        .unwrap()
+        .success());
+    let options = ExtractOptions {
+        debug_info: Some(debug_file),
+        ..Default::default()
+    };
+    let contract = extract_with_options(&plain, None, &options).unwrap();
+    assert!(
+        contract
+            .source
+            .debug_info
+            .as_ref()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("identity could not be verified")),
+        "unverifiable identity must warn: {:?}",
+        contract.source.debug_info.as_ref().unwrap().warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dsym_uuid_mismatch_is_hard_error() {
+    let dir = std::env::temp_dir().join(format!("kawim-dsym-id-{}", std::process::id()));
+    let dwarf_dir = dir
+        .join("libf.dylib.dSYM")
+        .join("Contents")
+        .join("Resources")
+        .join("DWARF");
+    std::fs::create_dir_all(&dwarf_dir).unwrap();
+    std::fs::copy(fixture("macho/libf.dylib"), dir.join("libf.dylib")).unwrap();
+    let mut dsym_bytes = std::fs::read(fixture(
+        "macho/libf.dylib.dSYM/Contents/Resources/DWARF/libf.dylib",
+    ))
+    .unwrap();
+    // Flip one UUID byte (LC_UUID payload at load-command offset+8;
+    // find the command by scanning load commands).
+    let ncmds = u32::from_le_bytes(dsym_bytes[16..20].try_into().unwrap()) as usize;
+    let mut off = 32usize;
+    let mut flipped = false;
+    for _ in 0..ncmds {
+        let cmd = u32::from_le_bytes(dsym_bytes[off..off + 4].try_into().unwrap());
+        let size = u32::from_le_bytes(dsym_bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if cmd == 0x1b {
+            dsym_bytes[off + 8] ^= 0xff;
+            flipped = true;
+        }
+        off += size;
+    }
+    assert!(flipped, "fixture dSYM must carry LC_UUID");
+    std::fs::write(dwarf_dir.join("libf.dylib"), &dsym_bytes).unwrap();
+
+    let err = extract(&dir.join("libf.dylib"), None).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("UUID"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replace a named ELF section's contents in-place (zero padded).
+fn elf_section_size(bytes: &[u8], wanted: &str) -> usize {
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(bytes[62..64].try_into().unwrap()) as usize;
+    let sh = |i: usize| shoff + i * shentsize;
+    let strtab_off = u64::from_le_bytes(
+        bytes[sh(shstrndx) + 24..sh(shstrndx) + 32]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    for i in 0..shnum {
+        let name_off = u32::from_le_bytes(bytes[sh(i)..sh(i) + 4].try_into().unwrap()) as usize;
+        let start = strtab_off + name_off;
+        let end = bytes[start..].iter().position(|b| *b == 0).unwrap() + start;
+        if &bytes[start..end] == wanted.as_bytes() {
+            return u64::from_le_bytes(bytes[sh(i) + 32..sh(i) + 40].try_into().unwrap()) as usize;
+        }
+    }
+    panic!("section {wanted} not found");
+}
+
+fn replace_elf_section(bytes: &mut [u8], wanted: &str, content: &[u8]) {
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(bytes[62..64].try_into().unwrap()) as usize;
+    let sh = |i: usize| shoff + i * shentsize;
+    let strtab_off = u64::from_le_bytes(
+        bytes[sh(shstrndx) + 24..sh(shstrndx) + 32]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    for i in 0..shnum {
+        let name_off = u32::from_le_bytes(bytes[sh(i)..sh(i) + 4].try_into().unwrap()) as usize;
+        let start = strtab_off + name_off;
+        let end = bytes[start..].iter().position(|b| *b == 0).unwrap() + start;
+        if &bytes[start..end] == wanted.as_bytes() {
+            let off =
+                u64::from_le_bytes(bytes[sh(i) + 24..sh(i) + 32].try_into().unwrap()) as usize;
+            let size =
+                u64::from_le_bytes(bytes[sh(i) + 32..sh(i) + 40].try_into().unwrap()) as usize;
+            assert!(
+                content.len() <= size,
+                "{wanted} too small for synthetic DWARF"
+            );
+            bytes[off..off + size].fill(0);
+            bytes[off..off + content.len()].copy_from_slice(content);
+            return;
+        }
+    }
+    panic!("section {wanted} not found");
+}
+
+fn uleb(mut n: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            return out;
+        }
+    }
+}
+
+/// Synthetic DWARF32 CU whose aggregate contains a self-referential
+/// anonymous member (flattening cycle) and a bitfield whose type is
+/// a self-referential typedef (type_byte_size cycle). Extraction
+/// must terminate bounded with a warning, never stack-overflow.
+#[test]
+fn cyclic_dwarf_is_bounded_not_stack_overflow() {
+    // Abbrev codes: 1 CU, 2 base, 3 typedef, 4 struct, 5 member,
+    // 6 subprogram, 7 parameter, 8 bitfield member.
+    // Tags: CU 0x11, base 0x24, typedef 0x16, struct 0x13,
+    // member 0x0d, subprogram 0x2e, parameter 0x05.
+    // Attrs: name 0x03 (string 0x08), byte_size 0x0b (udata 0x0f),
+    // type 0x49 (ref4 0x13), language 0x13 (data2 0x05),
+    // data_member_location 0x38 (udata), bit_size 0x0d (udata),
+    // bit_offset 0x0c (udata).
+    let mut abbrev: Vec<u8> = Vec::new();
+    let mut decl = |code: u64, tag: u64, children: u8, attrs: &[(u64, u64)]| {
+        abbrev.extend(uleb(code));
+        abbrev.extend(uleb(tag));
+        abbrev.push(children);
+        for (a, f) in attrs {
+            abbrev.extend(uleb(*a));
+            abbrev.extend(uleb(*f));
+        }
+        abbrev.extend([0, 0]);
+    };
+    decl(1, 0x11, 1, &[(0x13, 0x05), (0x03, 0x08)]);
+    decl(2, 0x24, 0, &[(0x03, 0x08), (0x0b, 0x0f)]);
+    decl(3, 0x16, 0, &[(0x03, 0x08), (0x49, 0x13)]);
+    decl(4, 0x13, 1, &[(0x03, 0x08), (0x0b, 0x0f)]);
+    decl(5, 0x0d, 0, &[(0x49, 0x13), (0x38, 0x0f)]);
+    decl(6, 0x2e, 1, &[(0x03, 0x08), (0x49, 0x13)]);
+    decl(7, 0x05, 0, &[(0x49, 0x13)]);
+    decl(
+        8,
+        0x0d,
+        0,
+        &[
+            (0x03, 0x08),
+            (0x49, 0x13),
+            (0x38, 0x0f),
+            (0x0d, 0x0f),
+            (0x0c, 0x0f),
+        ],
+    );
+    abbrev.push(0);
+
+    // DIEs after the 11-byte CU header; offsets are unit-relative.
+    // Layout is built with placeholders, then ref4s patched by name.
+    let mut dies: Vec<u8> = Vec::new();
+    let mut marks: std::collections::HashMap<&'static str, u32> = Default::default();
+    let mut patches: Vec<(usize, &'static str)> = Vec::new();
+    let header = 11u32;
+    let mut die = |dies: &mut Vec<u8>, mark: Option<&'static str>, bytes: &[u8]| {
+        if let Some(m) = mark {
+            marks.insert(m, header + dies.len() as u32);
+        }
+        dies.extend_from_slice(bytes);
+    };
+    // CU: language DW_LANG_C99 = 0x000c, name "cyc.c"
+    die(&mut dies, None, &[1, 0x0c, 0x00]);
+    dies.extend(b"cyc.c\0");
+    // base int
+    die(&mut dies, Some("int"), &[2]);
+    dies.extend(b"int\0");
+    dies.extend(uleb(4));
+    // typedef cyc_t -> itself
+    die(&mut dies, Some("typedef"), &[3]);
+    dies.extend(b"cyc_t\0");
+    patches.push((dies.len(), "typedef"));
+    dies.extend([0; 4]);
+    // anonymous struct (empty name): member -> itself
+    die(&mut dies, Some("anon"), &[4, 0]);
+    dies.extend(uleb(8));
+    die(&mut dies, None, &[5]);
+    patches.push((dies.len(), "anon"));
+    dies.extend([0; 4]);
+    dies.extend(uleb(0));
+    dies.push(0); // end anon children
+                  // struct Outer: anon member + bitfield of cyclic typedef
+    die(&mut dies, Some("outer"), &[4]);
+    dies.extend(b"Outer\0");
+    dies.extend(uleb(16));
+    die(&mut dies, None, &[5]);
+    patches.push((dies.len(), "anon"));
+    dies.extend([0; 4]);
+    dies.extend(uleb(0));
+    die(&mut dies, None, &[8]);
+    dies.extend(b"flags\0");
+    patches.push((dies.len(), "typedef"));
+    dies.extend([0; 4]);
+    dies.extend(uleb(8)); // location
+    dies.extend(uleb(3)); // bit_size
+    dies.extend(uleb(0)); // legacy bit_offset
+    dies.push(0); // end Outer children
+                  // subprogram process(struct Outer) -> int
+    die(&mut dies, None, &[6]);
+    dies.extend(b"process\0");
+    patches.push((dies.len(), "int"));
+    dies.extend([0; 4]);
+    die(&mut dies, None, &[7]);
+    patches.push((dies.len(), "outer"));
+    dies.extend([0; 4]);
+    dies.push(0); // end subprogram children
+    dies.push(0); // end CU children
+    for (at, mark) in patches {
+        let target = marks[mark];
+        dies[at..at + 4].copy_from_slice(&target.to_le_bytes());
+    }
+    let mut bytes = std::fs::read(fixture("c_gcc_o2.so")).unwrap();
+    // Pad inside the unit (null DIEs) so section padding is not
+    // parsed as further compilation units.
+    let info_size = elf_section_size(&bytes, ".debug_info");
+    dies.resize(info_size - 11, 0);
+    let mut info: Vec<u8> = Vec::new();
+    info.extend(((dies.len() + 7) as u32).to_le_bytes()); // unit_length
+    info.extend(4u16.to_le_bytes()); // DWARF v4
+    info.extend(0u32.to_le_bytes()); // abbrev offset
+    info.push(8); // address size
+    info.extend(&dies);
+
+    replace_elf_section(&mut bytes, ".debug_abbrev", &abbrev);
+    replace_elf_section(&mut bytes, ".debug_info", &info);
+    let contract = kawim::extract_bytes(&bytes, "cyclic.so").unwrap();
+    let debug = contract.source.debug_info.as_ref().unwrap();
+    assert!(
+        debug
+            .warnings
+            .iter()
+            .any(|w| w.contains("cyclic") || w.contains("truncated")),
+        "cyclic DWARF must warn, not crash: {:?}",
+        debug.warnings
+    );
 }

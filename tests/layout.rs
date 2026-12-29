@@ -26,7 +26,11 @@ fn layout_changes(report: &kawim::VerifyReport) -> Vec<(&str, &str, &str)> {
     report
         .changes
         .iter()
-        .filter(|c| c.change.starts_with("layout") || c.change.starts_with("aggregate"))
+        .filter(|c| {
+            c.change.starts_with("layout")
+                || c.change.starts_with("aggregate")
+                || c.change == "internal_layout_changed"
+        })
         .map(|c| (c.severity.as_str(), c.change.as_str(), c.symbol.as_str()))
         .collect()
 }
@@ -34,7 +38,7 @@ fn layout_changes(report: &kawim::VerifyReport) -> Vec<(&str, &str, &str)> {
 #[test]
 fn dwarf_layout_extraction_coverage_and_shapes() {
     let contract = extract(&fixture("layout_gcc_o2.so"), None).unwrap();
-    assert_eq!(contract.schema_version, 3);
+    assert_eq!(contract.schema_version, 4);
     let info = contract.source.debug_info.as_ref().unwrap();
     assert_eq!(info.aggregates, 10);
     assert_eq!(info.layouts_resolved, 9);
@@ -90,19 +94,19 @@ fn gcc_vs_clang_layouts_have_zero_layout_changes() {
 #[test]
 fn cpp_inheritance_virtual_access_extracted() {
     let contract = extract(&fixture("layout_cpp_gcc_o2.so"), None).unwrap();
-    let derived = aggregate(&contract, "struct Derived");
+    let derived = aggregate(&contract, "struct demo::Derived");
     assert_eq!(derived.bases.len(), 1);
-    assert_eq!(derived.bases[0].name, "struct Base");
+    assert_eq!(derived.bases[0].name, "struct demo::Base");
     assert_eq!(derived.bases[0].offset, Some(0));
     assert_eq!(
         derived.virtual_functions.as_deref(),
         Some(&["~Derived".to_string(), "f".to_string()][..])
     );
-    let mid = aggregate(&contract, "struct Mid");
+    let mid = aggregate(&contract, "struct demo::Mid");
     assert!(mid.bases[0].virtual_base);
     assert_eq!(mid.bases[0].offset, None);
     assert_eq!(mid.bases[0].vbase_vtable_offset, Some(24));
-    let widget = aggregate(&contract, "class Widget");
+    let widget = aggregate(&contract, "class demo::Widget");
     let w = widget.members.iter().find(|m| m.name == "w").unwrap();
     let secret = widget.members.iter().find(|m| m.name == "secret").unwrap();
     assert_eq!(w.access.as_deref(), Some("public"));
@@ -138,21 +142,22 @@ fn appended_growing_by_value_breaking_pointer_only_suspicious() {
         "{changes:?}"
     );
     assert!(
-        changes.contains(&("suspicious", "layout_suspicious", "struct Handle")),
+        changes.contains(&("suspicious", "layout_changed_pointer_only", "struct Handle")),
         "{changes:?}"
     );
-    // Strict does not reclassify the pointer-only append.
+    // Strict promotes direct-pointer layout changes to breaking.
     let strict = compare_contracts_with_options(
         &old,
         &new,
         &VerifyOptions {
             strict_signatures: true,
             min_signature_coverage: None,
+            ..Default::default()
         },
     );
     assert!(layout_changes(&strict).contains(&(
-        "suspicious",
-        "layout_suspicious",
+        "breaking",
+        "layout_changed_pointer_only",
         "struct Handle"
     )));
 }
@@ -195,6 +200,12 @@ fn pdb_layout_extraction_and_dwarf_equivalence_modulo_enumerated() {
     );
     let opaque = aggregate(&pe, "struct Opaque");
     assert!(!opaque.resolved);
+    // PDB reachability tiers: Config by value, Handle direct
+    // pointer (no declaration-file signal in PDB).
+    assert_eq!(aggregate(&pe, "struct Config").reachability, "by_value");
+    let handle = aggregate(&pe, "struct Handle");
+    assert_eq!(handle.reachability, "direct_pointer");
+    assert!(!handle.public_signal);
 
     // C++ PDB: forward-reference-only Derived stays unresolved
     // (honest), Widget layout complete with qualified name.
@@ -263,4 +274,234 @@ fn msvc_layout_fixtures_when_required() {
     let pe = extract(&fixture("msvc/layout_pe.dll"), None).unwrap();
     let point = aggregate(&pe, "struct Point");
     assert_eq!(point.size, Some(24));
+}
+
+#[test]
+fn reachability_tiers_and_public_signals_classify() {
+    let old = extract(&fixture("tiers_gcc_o2.so"), None).unwrap();
+    assert_eq!(old.schema_version, 4);
+    assert_eq!(aggregate(&old, "struct ByVal").reachability, "by_value");
+    assert_eq!(
+        aggregate(&old, "struct Caller").reachability,
+        "direct_pointer"
+    );
+    assert!(!aggregate(&old, "struct Caller").public_signal);
+    assert_eq!(aggregate(&old, "struct Inner").reachability, "transitive");
+    assert_eq!(
+        aggregate(&old, "struct Handle").reachability,
+        "direct_pointer"
+    );
+    // Public-header definition upgrades direct_pointer.
+    let pub_agg = aggregate(&old, "struct Pub");
+    assert_eq!(pub_agg.reachability, "direct_pointer");
+    assert!(pub_agg.public_signal);
+    assert_eq!(pub_agg.decl_file.as_deref(), Some("tiers_pub.h"));
+    // Exported data object type is observable.
+    assert!(aggregate(&old, "struct Exported").public_signal);
+
+    let new = extract(&fixture("tiers_insert.so"), None).unwrap();
+    let report = compare_contracts(&old, &new);
+    let changes = layout_changes(&report);
+    assert!(
+        changes.contains(&("breaking", "layout_changed", "struct ByVal")),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&("breaking", "layout_changed", "struct Pub")),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&("suspicious", "layout_changed_pointer_only", "struct Caller")),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&("compatible", "internal_layout_changed", "struct Inner")),
+        "{changes:?}"
+    );
+    assert_eq!(report.summary.internal_layout_changes, 1);
+
+    // Strict promotes direct_pointer to breaking, transitive to
+    // suspicious.
+    let strict = compare_contracts_with_options(
+        &old,
+        &new,
+        &VerifyOptions {
+            strict_signatures: true,
+            ..Default::default()
+        },
+    );
+    let changes = layout_changes(&strict);
+    assert!(
+        changes.contains(&("breaking", "layout_changed_pointer_only", "struct Caller")),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&("suspicious", "internal_layout_changed", "struct Inner")),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn public_and_suppress_type_allowlists() {
+    let options = kawim::ExtractOptions {
+        public_types: vec!["Caller".to_string()],
+        suppressed_types: vec!["Inner".to_string()],
+        ..Default::default()
+    };
+    let old = kawim::extract_with_options(&fixture("tiers_gcc_o2.so"), None, &options).unwrap();
+    assert!(aggregate(&old, "struct Caller").public_signal);
+    assert!(old.aggregates.iter().all(|a| a.name != "struct Inner"));
+    assert_eq!(old.public_types, vec!["Caller".to_string()]);
+    assert_eq!(old.suppressed_types, vec!["Inner".to_string()]);
+    // Round-trip through YAML keeps the allowlists.
+    let parsed = parse_contract(&old.to_yaml().unwrap()).unwrap();
+    assert_eq!(parsed.public_types, old.public_types);
+    assert_eq!(parsed.suppressed_types, old.suppressed_types);
+
+    let new = extract(&fixture("tiers_insert.so"), None).unwrap();
+    let report = compare_contracts(&old, &new);
+    let changes = layout_changes(&report);
+    assert!(
+        changes.contains(&("breaking", "layout_changed", "struct Caller")),
+        "{changes:?}"
+    );
+    assert!(
+        changes.iter().all(|(_, _, name)| *name != "struct Inner"),
+        "{changes:?}"
+    );
+
+    // Verify-time override is applied and reported.
+    let plain_old = extract(&fixture("tiers_gcc_o2.so"), None).unwrap();
+    let report = compare_contracts_with_options(
+        &plain_old,
+        &new,
+        &VerifyOptions {
+            public_types: vec!["struct Caller".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(layout_changes(&report).contains(&("breaking", "layout_changed", "struct Caller")));
+    assert!(
+        report.warnings.iter().any(|w| w.contains("override")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn dwarf_cu_with_many_root_children_extracts_tail_signatures() {
+    // Regression: CU root with >4096 children silently lost tail
+    // subprograms (SQLite). Tail functions must be signed.
+    let contract = extract(&fixture("many_gcc_o0.so"), None).unwrap();
+    for name in ["kawim_many_tail_a", "kawim_many_tail_b"] {
+        let symbol = contract
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} missing"));
+        assert!(symbol.signature.is_some(), "{name} unsigned");
+    }
+    let info = contract.source.debug_info.as_ref().unwrap();
+    assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+}
+
+#[test]
+fn truncation_warning_is_first_class_and_strict_breaks() {
+    let contract = extract(&fixture("many_params.so"), None).unwrap();
+    let info = contract.source.debug_info.as_ref().unwrap();
+    assert!(
+        info.warnings.iter().any(|w| w.contains("truncated")),
+        "{:?}",
+        info.warnings
+    );
+    // Truncated signature is not recorded as if complete.
+    let symbol = contract
+        .symbols
+        .iter()
+        .find(|s| s.name == "kawim_many_params")
+        .unwrap();
+    assert!(symbol.signature.is_none());
+
+    let report = compare_contracts(&contract, &contract);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| c.severity == "suspicious" && c.change == "extraction_truncated"),
+        "{:?}",
+        report.changes
+    );
+    assert!(!report.warnings.is_empty());
+    let strict = compare_contracts_with_options(
+        &contract,
+        &contract,
+        &VerifyOptions {
+            strict_signatures: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        strict
+            .changes
+            .iter()
+            .any(|c| c.severity == "breaking" && c.change == "extraction_truncated"),
+        "{:?}",
+        strict.changes
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json["warnings"].is_array());
+}
+
+#[test]
+fn schema_v3_contract_verifies_disclosed_and_strict_rejects() {
+    // Downgrade a v4 contract to v3 shape: by_value booleans, no
+    // reachability. Verify must disclose reduced tiers; strict
+    // must demand re-extraction.
+    let current = extract(&fixture("tiers_gcc_o2.so"), None).unwrap();
+    let mut yaml = current.to_yaml().unwrap();
+    yaml = yaml.replace("schema_version: 4", "schema_version: 3");
+    let mut lines: Vec<String> = Vec::new();
+    for line in yaml.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("reachability: ") {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            lines.push(format!("{indent}by_value: {}", rest == "by_value"));
+        } else if line.contains("public_signal:") || line.contains("decl_file:") {
+            continue;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    // Tier-split coverage counts are v4-only; strip them too.
+    let yaml: String = lines
+        .into_iter()
+        .filter(|l| {
+            !l.contains("layouts_by_value")
+                && !l.contains("layouts_direct")
+                && !l.contains("layouts_transitive")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let old = parse_contract(&yaml).unwrap();
+    assert_eq!(old.schema_version, 3);
+    assert_eq!(
+        aggregate(&old, "struct Caller").reachability,
+        "direct_pointer"
+    );
+    let report = compare_contracts(&old, &current);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("schema v3")),
+        "{:?}",
+        report.warnings
+    );
+    let err = kawim::verify_with_all_options(
+        &fixture("tiers_gcc_o2.so"),
+        &old,
+        &kawim::ExtractOptions::default(),
+        &VerifyOptions {
+            strict_signatures: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("re-extract"), "{err:#}");
 }
