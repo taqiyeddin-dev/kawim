@@ -21,6 +21,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[cfg(target_os = "linux")]
 fn compile(dir: &Path, source_name: &str, source: &str, out_name: &str, args: &[&str]) -> PathBuf {
     let src = dir.join(source_name);
     std::fs::write(&src, source).unwrap();
@@ -46,6 +47,7 @@ fn warnings_of(contract: &kawim::Contract) -> Vec<String> {
 }
 
 // Item 9: constants caps must warn, never silently evict.
+#[cfg(target_os = "linux")]
 #[test]
 fn constants_cap_warns() {
     let dir = temp_dir("constants-cap");
@@ -177,6 +179,7 @@ fn no_double_reporting_and_aggregate_totals() {
 }
 
 // Item 12: same-named aggregates in different namespaces do not collide.
+#[cfg(target_os = "linux")]
 #[test]
 fn namespace_aggregates_qualified() {
     let dir = temp_dir("namespace");
@@ -202,6 +205,7 @@ fn namespace_aggregates_qualified() {
 }
 
 // Item 13: a local variable must not shadow/block the exported object.
+#[cfg(target_os = "linux")]
 #[test]
 fn local_variable_does_not_block_exported_object() {
     let dir = temp_dir("local-var");
@@ -280,6 +284,7 @@ fn contract_parse_bounds_and_validation() {
 }
 
 // Item 16: split DWARF, debuglink, and zstd degrade with warnings.
+#[cfg(target_os = "linux")]
 #[test]
 fn split_debuglink_zstd_warn_not_silent() {
     let dir = temp_dir("split");
@@ -370,6 +375,7 @@ fn atomic_write_does_not_follow_symlink() {
 }
 
 // Item 27: DWARF calling convention recorded when stated.
+#[cfg(target_os = "linux")]
 #[test]
 fn dwarf_calling_convention_recorded() {
     let dir = temp_dir("cc");
