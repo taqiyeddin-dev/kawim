@@ -22,8 +22,8 @@
 //!   exports, never panics and never partial contracts. Work is
 //!   bounded by explicit caps mirroring `dwarf.rs`.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -33,8 +33,8 @@ use pdb::{FallibleIterator, PrimitiveKind, SymbolData, TypeData, TypeIndex};
 use crate::dwarf::merge_aggregate;
 use crate::dwarf::ExportRef;
 use crate::signature::{
-    collapse_whitespace, Aggregate, AggregateBase, AggregateMember, Parameter, Quals, Signature,
-    SignatureMap, TypeExpr,
+    collapse_whitespace, Aggregate, AggregateBase, AggregateMember, Parameter, Quals, Reachability,
+    Signature, SignatureMap, TypeExpr,
 };
 
 const MAX_MODULES: usize = 100_000;
@@ -56,6 +56,7 @@ pub struct PdbOutcome {
     pub aggregates: Vec<Aggregate>,
     /// "external-file" (explicit `--pdb`) or "sibling" (discovered).
     pub origin: String,
+    pub warnings: Vec<String>,
 }
 
 /// CodeView identity carried by the PE debug directory.
@@ -116,6 +117,7 @@ pub fn collect_signatures(
     exports: &[ExportRef],
     binary_path: Option<&Path>,
     pdb_path: Option<&Path>,
+    forced_types: &[String],
 ) -> Result<Option<PdbOutcome>> {
     if format != "PE" {
         if pdb_path.is_some() {
@@ -159,11 +161,13 @@ pub fn collect_signatures(
         }
     };
 
-    let (signatures, aggregates) = load_and_match(&path, &binary_name, rsds, exports)?;
+    let (signatures, aggregates, warnings) =
+        load_and_match(&path, &binary_name, rsds, exports, forced_types)?;
     Ok(Some(PdbOutcome {
         signatures,
         aggregates,
         origin: origin.to_string(),
+        warnings,
     }))
 }
 
@@ -361,7 +365,8 @@ fn load_and_match(
     binary_name: &str,
     rsds: ([u8; 16], u32),
     exports: &[ExportRef],
-) -> Result<(SignatureMap, Vec<Aggregate>)> {
+    forced_types: &[String],
+) -> Result<(SignatureMap, Vec<Aggregate>, Vec<String>)> {
     let metadata = std::fs::metadata(pdb_path)
         .with_context(|| format!("cannot read PDB '{}'", pdb_path.display()))?;
     if metadata.len() > MAX_DEBUG_BYTES {
@@ -380,7 +385,8 @@ fn load_and_match(
     // run the parse under catch_unwind with the panic hook silenced
     // for the duration.
     let exports_owned: Vec<ExportRef> = exports.to_vec();
-    let result = catch_panic(|| parse_and_match(&bytes, rsds, &exports_owned));
+    let forced_owned: Vec<String> = forced_types.to_vec();
+    let result = catch_panic(|| parse_and_match(&bytes, rsds, &exports_owned, &forced_owned));
     match result {
         Ok(Ok(signatures)) => Ok(signatures),
         Ok(Err(e)) => Err(e.context(format!(
@@ -411,7 +417,8 @@ fn parse_and_match(
     bytes: &[u8],
     rsds: ([u8; 16], u32),
     exports: &[ExportRef],
-) -> Result<(SignatureMap, Vec<Aggregate>)> {
+    forced_types: &[String],
+) -> Result<(SignatureMap, Vec<Aggregate>, Vec<String>)> {
     let (rsds_guid, rsds_age) = rsds;
     let mut pdb =
         pdb::PDB::open(Cursor::new(bytes)).map_err(|e| anyhow!("not a valid PDB file: {e}"))?;
@@ -510,6 +517,8 @@ fn parse_and_match(
         finder,
         definitions,
         collect: RefCell::new(Vec::new()),
+        warnings: RefCell::new(BTreeSet::new()),
+        current_tier: Cell::new(Reachability::ByValue),
     };
 
     // Procedure symbols from per-module streams, with parameter
@@ -584,6 +593,10 @@ fn parse_and_match(
         }
     }
 
+    // Global data symbols (exported objects): collected from the
+    // global stream below, matched to object exports so their
+    // aggregate layout is recorded like DWARF (audit item 12).
+    let mut data_symbols: Vec<(String, TypeIndex)> = Vec::new();
     // Public symbols (mangled name + RVA) from the global stream:
     // the thunk bridge for matching. pdb 0.8 has no separate
     // publics accessor; S_PUB32 records arrive here (spike-verified).
@@ -597,8 +610,13 @@ fn parse_and_match(
             .next()
             .map_err(|e| anyhow!("cannot parse PDB global symbols: {e}"))?
         {
-            if let Ok(SymbolData::Public(public)) = symbol.parse() {
-                if public.function || public.code {
+            match symbol.parse() {
+                Ok(SymbolData::Data(data)) if data.global => {
+                    if data_symbols.len() < MAX_PUBLICS {
+                        data_symbols.push((data.name.to_string().into_owned(), data.type_index));
+                    }
+                }
+                Ok(SymbolData::Public(public)) if public.function || public.code => {
                     if publics.len() >= MAX_PUBLICS {
                         return Err(anyhow!(
                             "PDB has more than {MAX_PUBLICS} public symbols (limit)"
@@ -609,11 +627,19 @@ fn parse_and_match(
                         public.offset.to_rva(&address_map).map(|r| r.0),
                     ));
                 }
+                _ => {}
             }
         }
     }
 
-    Ok(match_exports(&ctx, &procedures, &publics, exports))
+    Ok(match_exports(
+        &ctx,
+        &procedures,
+        &publics,
+        &data_symbols,
+        exports,
+        forced_types,
+    ))
 }
 
 /// Match exports to procedures: exact name (unique only), then RVA
@@ -623,8 +649,10 @@ fn match_exports(
     ctx: &TypeCtx<'_>,
     procedures: &[Procedure],
     publics: &[(String, Option<u32>)],
+    data_symbols: &[(String, TypeIndex)],
     exports: &[ExportRef],
-) -> (SignatureMap, Vec<Aggregate>) {
+    forced_types: &[String],
+) -> (SignatureMap, Vec<Aggregate>, Vec<String>) {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_rva: HashMap<u32, Vec<usize>> = HashMap::new();
     for (index, proc) in procedures.iter().enumerate() {
@@ -639,7 +667,7 @@ fn match_exports(
     }
 
     let mut signatures: SignatureMap = BTreeMap::new();
-    let mut reachable: Vec<(String, TypeIndex, bool)> = Vec::new();
+    let mut reachable: Vec<(String, TypeIndex, Reachability)> = Vec::new();
     let mut conflicted: HashSet<(String, Option<String>)> = HashSet::new();
     for export in exports {
         if !export.is_function_like() || export.forwarded {
@@ -670,8 +698,65 @@ fn match_exports(
     for key in conflicted {
         signatures.remove(&key);
     }
-    let aggregates = ctx.extract_aggregates(reachable);
-    (signatures, aggregates)
+    // Exported data objects: unique global data symbol with the
+    // export's name; its aggregate is by_value + public signal.
+    let mut public_data_types: BTreeSet<String> = BTreeSet::new();
+    for export in exports {
+        if export.is_function_like() || export.forwarded {
+            continue;
+        }
+        let matches: Vec<TypeIndex> = data_symbols
+            .iter()
+            .filter(|(name, _)| name == &export.name)
+            .map(|(_, index)| *index)
+            .collect();
+        if matches.len() == 1 {
+            ctx.collect.borrow_mut().clear();
+            let _ = translate(ctx, matches[0], 0, &mut Vec::new(), Reachability::ByValue);
+            for (name, index, tier) in ctx.collect.borrow_mut().drain(..) {
+                public_data_types.insert(name.clone());
+                reachable.push((name, index, tier));
+            }
+        }
+    }
+    // Force-collect declared public types (void* surface):
+    // search every aggregate definition by name.
+    for entry in forced_types {
+        for (name, indices) in &ctx.definitions {
+            if crate::contract::type_name_matches(entry, name) {
+                for index in indices {
+                    reachable.push((name.clone(), *index, Reachability::ByValue));
+                }
+            }
+        }
+    }
+    let mut aggregates = ctx.extract_aggregates(reachable);
+    for aggregate in &mut aggregates {
+        if public_data_types.contains(&aggregate.name) {
+            aggregate.public_signal = true;
+            if aggregate.public_signal_reason.is_none() {
+                aggregate.public_signal_reason =
+                    Some("type of an exported data object".to_string());
+            }
+        }
+        if forced_types
+            .iter()
+            .any(|entry| crate::contract::type_name_matches(entry, &aggregate.name))
+        {
+            aggregate.public_signal = true;
+            aggregate.public_signal_reason = Some("declared with --public-type".to_string());
+        }
+    }
+    let mut warnings: Vec<String> = ctx.warnings.borrow().iter().cloned().collect();
+    if !aggregates.is_empty() {
+        warnings.push(
+            "PDB does not record declaration files, alignment, or typedef names; the public-header signal and declared typedef names are unavailable for PE aggregates"
+                .to_string(),
+        );
+    }
+    warnings.sort();
+    warnings.dedup();
+    (signatures, aggregates, warnings)
 }
 
 fn choose_procedure(
@@ -728,7 +813,15 @@ fn choose_procedure(
 struct TypeCtx<'t> {
     finder: pdb::TypeFinder<'t>,
     definitions: HashMap<String, Vec<TypeIndex>>,
-    collect: RefCell<Vec<(String, TypeIndex, bool)>>,
+    collect: RefCell<Vec<(String, TypeIndex, Reachability)>>,
+    warnings: RefCell<BTreeSet<String>>,
+    current_tier: Cell<Reachability>,
+}
+
+impl TypeCtx<'_> {
+    fn warn(&self, message: String) {
+        self.warnings.borrow_mut().insert(message);
+    }
 }
 
 impl TypeCtx<'_> {
@@ -784,7 +877,7 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
                         ctx.collect.borrow_mut().push((
                             aggregate_name(keyword, &class.name.to_string(), class.size),
                             member.class_type,
-                            false,
+                            Reachability::ByValue,
                         ));
                         Some(collapse_whitespace(&class.name.to_string()))
                     }
@@ -807,6 +900,10 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
         _ => return None,
     };
     if arguments.len() > MAX_PARAMETERS {
+        ctx.warn(format!(
+            "extraction truncated: procedure '{}' has more than {MAX_PARAMETERS} parameters; signature not recorded",
+            proc.name
+        ));
         return None;
     }
     // parameter_count must agree with the argument list, allowing
@@ -841,7 +938,7 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
         if lone_void {
             continue;
         }
-        let (expr, resolved) = translate(ctx, argument, 0, &mut Vec::new(), true);
+        let (expr, resolved) = translate(ctx, argument, 0, &mut Vec::new(), Reachability::ByValue);
         // Array parameters decay to pointers, matching C semantics
         // and the DWARF side.
         let expr = match expr {
@@ -857,6 +954,10 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
         });
     }
     if parameters.len() > MAX_PARAMETERS {
+        ctx.warn(format!(
+            "extraction truncated: procedure '{}' parameter list exceeded cap; signature not recorded",
+            proc.name
+        ));
         return None;
     }
 
@@ -873,7 +974,7 @@ fn build_signature(ctx: &TypeCtx<'_>, proc: &Procedure, matched_by: &str) -> Opt
 
     let (return_type, return_resolved) = match return_index {
         Some(index) if !ctx.is_no_type(index) => {
-            let (expr, resolved) = translate(ctx, index, 0, &mut Vec::new(), true);
+            let (expr, resolved) = translate(ctx, index, 0, &mut Vec::new(), Reachability::ByValue);
             (expr.render(), resolved)
         }
         _ => {
@@ -988,17 +1089,20 @@ fn translate(
     index: TypeIndex,
     depth: usize,
     path: &mut Vec<u32>,
-    by_value: bool,
+    tier: Reachability,
 ) -> (TypeExpr, bool) {
     let unknown = || (TypeExpr::Named("unknown".to_string()), false);
     if depth > MAX_TYPE_DEPTH || path.contains(&index.0) {
+        ctx.warn(format!(
+            "extraction truncated: PDB type nesting deeper than {MAX_TYPE_DEPTH} or cyclic; type marked unresolved"
+        ));
         return unknown();
     }
     let Some(data) = ctx.parse(index) else {
         return unknown();
     };
     path.push(index.0);
-    let result = translate_data(ctx, data, index, depth, path, by_value);
+    let result = translate_data(ctx, data, index, depth, path, tier);
     path.pop();
     result
 }
@@ -1009,7 +1113,7 @@ fn translate_data(
     index: TypeIndex,
     depth: usize,
     path: &mut Vec<u32>,
-    by_value: bool,
+    tier: Reachability,
 ) -> (TypeExpr, bool) {
     let unknown = || (TypeExpr::Named("unknown".to_string()), false);
     match data {
@@ -1025,8 +1129,7 @@ fn translate_data(
             }
         }
         TypeData::Modifier(modifier) => {
-            let (inner, resolved) =
-                translate(ctx, modifier.underlying_type, depth + 1, path, by_value);
+            let (inner, resolved) = translate(ctx, modifier.underlying_type, depth + 1, path, tier);
             let quals = Quals {
                 is_const: modifier.constant,
                 is_volatile: modifier.volatile,
@@ -1059,17 +1162,17 @@ fn translate_data(
             match mode {
                 pdb::PointerMode::Pointer => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path, false);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, tier.demote());
                     (TypeExpr::Pointer(Box::new(inner), quals), resolved)
                 }
                 pdb::PointerMode::LValueReference => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path, true);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, tier);
                     (TypeExpr::Reference(Box::new(inner)), resolved)
                 }
                 pdb::PointerMode::RValueReference => {
                     let (inner, resolved) =
-                        translate(ctx, pointer.underlying_type, depth + 1, path, true);
+                        translate(ctx, pointer.underlying_type, depth + 1, path, tier);
                     (TypeExpr::RValueReference(Box::new(inner)), resolved)
                 }
                 // Pointer-to-member has no DWARF-side canonical
@@ -1085,21 +1188,17 @@ fn translate_data(
                 pdb::ClassKind::Interface => "class",
             };
             let name = aggregate_name(keyword, &class.name.to_string(), class.size);
-            ctx.collect
-                .borrow_mut()
-                .push((name.clone(), index, by_value));
+            ctx.collect.borrow_mut().push((name.clone(), index, tier));
             (TypeExpr::Named(name), true)
         }
         TypeData::Union(union) => {
             let name = aggregate_name("union", &union.name.to_string(), union.size);
-            ctx.collect
-                .borrow_mut()
-                .push((name.clone(), index, by_value));
+            ctx.collect.borrow_mut().push((name.clone(), index, tier));
             (TypeExpr::Named(name), true)
         }
         TypeData::Enumeration(enumeration) => {
             let (underlying, resolved) =
-                translate(ctx, enumeration.underlying_type, depth + 1, path, by_value);
+                translate(ctx, enumeration.underlying_type, depth + 1, path, tier);
             let name = collapse_whitespace(&enumeration.name.to_string());
             let rendered = if name.contains("<unnamed") || name.contains("__unnamed") {
                 format!("enum <anonymous> : {}", underlying.render())
@@ -1109,7 +1208,7 @@ fn translate_data(
             (TypeExpr::Named(rendered), resolved)
         }
         TypeData::Array(array) => {
-            let (element, resolved) = translate(ctx, array.element_type, depth + 1, path, by_value);
+            let (element, resolved) = translate(ctx, array.element_type, depth + 1, path, tier);
             // Dimensions are aggregated byte sizes (`[16, 64]` for
             // `float[4][4]`); element counts need the element size,
             // known only for primitives and sized aggregates.
@@ -1120,7 +1219,7 @@ fn translate_data(
             // Function-pointer target.
             let (return_type, return_resolved) = match procedure.return_type {
                 Some(index) if !ctx.is_no_type(index) => {
-                    translate(ctx, index, depth + 1, path, true)
+                    translate(ctx, index, depth + 1, path, Reachability::ByValue)
                 }
                 _ => (TypeExpr::Named("void".to_string()), true),
             };
@@ -1128,6 +1227,10 @@ fn translate_data(
                 return unknown();
             };
             if list.arguments.len() > MAX_PARAMETERS {
+                ctx.warn(
+                    "extraction truncated: function type parameter list exceeded cap; type marked unresolved"
+                        .to_string(),
+                );
                 return unknown();
             }
             let mut params = Vec::new();
@@ -1146,7 +1249,7 @@ fn translate_data(
                 if list.arguments.len() == 1 && ctx.is_void(argument) {
                     continue;
                 }
-                let (expr, ok) = translate(ctx, argument, depth + 1, path, true);
+                let (expr, ok) = translate(ctx, argument, depth + 1, path, Reachability::ByValue);
                 resolved &= ok;
                 let expr = match expr {
                     TypeExpr::Array(element, _) => TypeExpr::Pointer(element, Quals::default()),
@@ -1250,34 +1353,50 @@ fn pdb_access(value: u8) -> Option<String> {
 }
 
 impl TypeCtx<'_> {
-    fn extract_aggregates(&self, reachable: Vec<(String, TypeIndex, bool)>) -> Vec<Aggregate> {
+    fn extract_aggregates(
+        &self,
+        reachable: Vec<(String, TypeIndex, Reachability)>,
+    ) -> Vec<Aggregate> {
         let mut by_name: BTreeMap<String, Aggregate> = BTreeMap::new();
         let mut queue = reachable;
-        let mut seen: HashSet<u32> = HashSet::new();
-        while let Some((name, index, by_value)) = queue.pop() {
+        // Best tier at which each type index was extracted; a
+        // stronger reach re-extracts so nested types inherit it.
+        let mut seen: HashMap<u32, Reachability> = HashMap::new();
+        while let Some((name, index, tier)) = queue.pop() {
             if by_name.len() >= MAX_AGGREGATES && !by_name.contains_key(&name) {
-                merge_aggregate(
-                    &mut by_name,
-                    Aggregate {
-                        name: name.clone(),
-                        kind: name.split(' ').next().unwrap_or("struct").to_string(),
-                        size: None,
-                        alignment: None,
-                        by_value,
-                        resolved: false,
-                        bases: Vec::new(),
-                        members: Vec::new(),
-                        virtual_functions: None,
-                    },
-                );
+                self.warn(format!(
+                    "extraction truncated: more than {MAX_AGGREGATES} reachable aggregates; remainder marked unresolved"
+                ));
+                let mut aggregate = Aggregate {
+                    name: name.clone(),
+                    kind: name.split(' ').next().unwrap_or("struct").to_string(),
+                    size: None,
+                    alignment: None,
+                    by_value: false,
+                    reachability: String::new(),
+                    public_signal: false,
+                    public_signal_reason: None,
+                    decl_file: None,
+                    resolved: false,
+                    bases: Vec::new(),
+                    members: Vec::new(),
+                    virtual_functions: None,
+                };
+                aggregate.set_tier(tier);
+                merge_aggregate(&mut by_name, aggregate);
                 continue;
             }
-            if !seen.insert(index.0) {
-                if let Some(existing) = by_name.get_mut(&name) {
-                    existing.by_value |= by_value;
+            match seen.get(&index.0) {
+                Some(&seen_tier) if tier <= seen_tier => {
+                    if let Some(existing) = by_name.get_mut(&name) {
+                        let merged = existing.tier().max(tier);
+                        existing.set_tier(merged);
+                    }
+                    continue;
                 }
-                continue;
+                _ => {}
             }
+            seen.insert(index.0, tier);
             // Resolve forward reference to definition record(s).
             let candidates: Vec<TypeIndex> = match self.parse(index) {
                 Some(TypeData::Class(class)) if class.properties.forward_reference() => self
@@ -1293,12 +1412,17 @@ impl TypeCtx<'_> {
                 _ => vec![index],
             };
             for candidate in candidates {
-                if candidate != index && !seen.insert(candidate.0) {
-                    continue;
+                if candidate != index {
+                    match seen.get(&candidate.0) {
+                        Some(&seen_tier) if tier <= seen_tier => continue,
+                        _ => {}
+                    }
+                    seen.insert(candidate.0, tier);
                 }
                 self.collect.borrow_mut().clear();
+                self.current_tier.set(tier);
                 let mut aggregate = self.extract_layout(&name, candidate);
-                aggregate.by_value = by_value;
+                aggregate.set_tier(tier);
                 merge_aggregate(&mut by_name, aggregate);
                 for nested in self.collect.borrow_mut().drain(..) {
                     queue.push(nested);
@@ -1317,6 +1441,10 @@ impl TypeCtx<'_> {
             size: None,
             alignment: None,
             by_value: false,
+            reachability: String::new(),
+            public_signal: false,
+            public_signal_reason: None,
+            decl_file: None,
             resolved: false,
             bases: Vec::new(),
             members: Vec::new(),
@@ -1359,6 +1487,9 @@ impl TypeCtx<'_> {
         while let Some(list_index) = field_list {
             chain += 1;
             if chain > MAX_FIELD_LIST_CHAIN {
+                self.warn(format!(
+                    "extraction truncated: aggregate '{name}' field list chain exceeded {MAX_FIELD_LIST_CHAIN}; layout marked unresolved"
+                ));
                 return unresolved(kind);
             }
             let Some(TypeData::FieldList(list)) = self.parse(list_index) else {
@@ -1369,12 +1500,21 @@ impl TypeCtx<'_> {
                 match field {
                     TypeData::Member(member) => {
                         if members.len() > MAX_MEMBERS {
+                            self.warn(format!(
+                                "extraction truncated: aggregate '{name}' has more than {MAX_MEMBERS} members; layout marked unresolved"
+                            ));
                             return unresolved(kind);
                         }
                         members.push(self.extract_member(&member));
                     }
                     TypeData::BaseClass(base) => {
-                        let (expr, _) = translate(self, base.base_class, 0, &mut Vec::new(), true);
+                        let (expr, _) = translate(
+                            self,
+                            base.base_class,
+                            0,
+                            &mut Vec::new(),
+                            self.current_tier.get(),
+                        );
                         bases.push(AggregateBase {
                             name: expr.render(),
                             offset: Some(u64::from(base.offset)),
@@ -1384,7 +1524,13 @@ impl TypeCtx<'_> {
                         });
                     }
                     TypeData::VirtualBaseClass(base) => {
-                        let (expr, _) = translate(self, base.base_class, 0, &mut Vec::new(), true);
+                        let (expr, _) = translate(
+                            self,
+                            base.base_class,
+                            0,
+                            &mut Vec::new(),
+                            self.current_tier.get(),
+                        );
                         bases.push(AggregateBase {
                             name: expr.render(),
                             offset: None,
@@ -1451,6 +1597,10 @@ impl TypeCtx<'_> {
             // PDB has no alignment field; never derived.
             alignment: None,
             by_value: false,
+            reachability: String::new(),
+            public_signal: false,
+            public_signal_reason: None,
+            decl_file: None,
             resolved: true,
             bases,
             members,
@@ -1461,8 +1611,13 @@ impl TypeCtx<'_> {
     fn extract_member(&self, member: &pdb::MemberType<'_>) -> AggregateMember {
         // Bitfield members point at an LF_BITFIELD record.
         if let Some(TypeData::Bitfield(bitfield)) = self.parse(member.field_type) {
-            let (expr, resolved) =
-                translate(self, bitfield.underlying_type, 0, &mut Vec::new(), true);
+            let (expr, resolved) = translate(
+                self,
+                bitfield.underlying_type,
+                0,
+                &mut Vec::new(),
+                self.current_tier.get(),
+            );
             let rendered = expr.render();
             return AggregateMember {
                 name: member.name.to_string().into_owned(),
@@ -1475,7 +1630,13 @@ impl TypeCtx<'_> {
                 access: pdb_access(member.attributes.access()),
             };
         }
-        let (expr, resolved) = translate(self, member.field_type, 0, &mut Vec::new(), true);
+        let (expr, resolved) = translate(
+            self,
+            member.field_type,
+            0,
+            &mut Vec::new(),
+            self.current_tier.get(),
+        );
         let rendered = expr.render();
         AggregateMember {
             name: member.name.to_string().into_owned(),

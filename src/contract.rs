@@ -16,17 +16,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::analyze_bytes;
 use crate::dwarf::{collect_signatures, ExportRef};
 use crate::signature::{
-    strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage, Signature,
+    strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage, Reachability, Signature,
 };
+use crate::{analyze_bytes, read_input_capped};
 
 /// Current contract schema version written by `extract`.
-/// v3 adds aggregate layouts and noexcept; additive-in-v2 was
-/// rejected because an old reader would silently ignore the new
-/// fields and report OK on exactly the breaking changes they catch.
-pub const CONTRACT_SCHEMA_VERSION: u32 = 3;
+/// v3 adds aggregate layouts and noexcept; v4 adds reachability
+/// tiers, public-visibility signals, extraction warnings, and
+/// type allowlists. Additive-in-old-schema was rejected because
+/// an old reader would silently ignore the new fields and
+/// misclassify exactly the changes they exist to classify.
+pub const CONTRACT_SCHEMA_VERSION: u32 = 4;
 /// Oldest contract schema version `verify` still understands.
 /// Schema v1 contracts have no signatures; v1/v2 have no layouts
 /// or noexcept, and that diffing is skipped for them (reported).
@@ -44,6 +46,27 @@ pub struct ExtractOptions {
     /// PDB (or the RSDS basename beside the binary) is used when
     /// present and must verify.
     pub pdb: Option<PathBuf>,
+    /// Aggregate names the maintainer declares public/observable
+    /// (`--public-type`, repeatable): layout changes breaking.
+    pub public_types: Vec<String>,
+    /// Aggregate names declared internal (`--suppress-type`,
+    /// repeatable): excluded from layout diffing entirely.
+    pub suppressed_types: Vec<String>,
+}
+
+/// Does an allowlist entry name this aggregate? Accepts the full
+/// canonical name (`struct Point`), the bare name (`Point`), or
+/// a qualified suffix (`demo::Widget` for `class demo::Widget`).
+pub fn type_name_matches(entry: &str, aggregate_name: &str) -> bool {
+    let entry = entry.trim();
+    if entry == aggregate_name {
+        return true;
+    }
+    let bare = aggregate_name
+        .split_once(' ')
+        .map(|(_, rest)| rest)
+        .unwrap_or(aggregate_name);
+    entry == bare || bare.ends_with(&format!("::{entry}"))
 }
 
 /// An immediate constant, serialized in YAML/JSON as a hex string
@@ -103,10 +126,17 @@ impl<'de> Deserialize<'de> for Constant {
 /// Where a contract came from. `file` is a basename only — no absolute
 /// paths, no timestamps — so contracts are reproducible and diffable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractSource {
     pub file: String,
     /// "ELF", "PE", "Mach-O", or "Mach-O (fat)".
     pub format: String,
+    /// Library identity recorded in the binary: ELF DT_SONAME,
+    /// PE export-directory DLL name, Mach-O LC_ID_DYLIB install
+    /// name (schema v4). Absent when the binary records none, and
+    /// in pre-v4 contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_name: Option<String>,
     /// Debug-info provenance and signature coverage (schema v2).
     /// Absent in schema v1 contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +147,7 @@ pub struct ContractSource {
 /// multiple entries may share an identity when a symbol exists in
 /// several GNU versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractSymbol {
     pub name: String,
     /// "function", "object", "ifunc", "export", "version", or "other".
@@ -150,8 +181,9 @@ fn default_true() -> bool {
     true
 }
 
-/// A behavioral contract (schema v3), as written by `kawim extract`.
+/// A behavioral contract (schema v4), as written by `kawim extract`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     pub schema_version: u32,
     pub tool: String,
@@ -162,6 +194,12 @@ pub struct Contract {
     /// (schema v3), sorted by (kind, name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aggregates: Vec<Aggregate>,
+    /// Maintainer-declared public types (schema v4 allowlist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_types: Vec<String>,
+    /// Maintainer-declared internal types (schema v4 allowlist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_types: Vec<String>,
 }
 
 impl Contract {
@@ -169,10 +207,11 @@ impl Contract {
     pub fn to_yaml(&self) -> Result<String> {
         let body = serde_yaml::to_string(self).context("cannot serialize contract")?;
         Ok(format!(
-            "# kawim behavioral contract (schema v{CONTRACT_SCHEMA_VERSION})\n\
+            "# kawim behavioral contract (schema v{})\n\
              # Deterministic snapshot of a binary's exported interface.\n\
              # Verify a newer binary with: kawim verify <file> --against <this file>\n\
-             {body}"
+             {body}",
+            self.schema_version
         ))
     }
 }
@@ -193,7 +232,7 @@ pub fn extract_with_options(
     filter: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<Contract> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))?;
+    let bytes = read_input_capped(path)?;
     let basename = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -219,7 +258,33 @@ pub fn extract_with_options(
                 }
             }
         }
-        contract.aggregates.retain(|a| haystack.contains(&a.name));
+        // Exact token-boundary match: `struct Point` must not be
+        // kept by a signature naming only `struct PointExtra`
+        // (audit item 27).
+        let contains_token = |haystack: &str, needle: &str| {
+            let bytes = haystack.as_bytes();
+            let mut start = 0;
+            while let Some(pos) = haystack[start..].find(needle) {
+                let at = start + pos;
+                let before_ok = at == 0
+                    || !(bytes[at - 1].is_ascii_alphanumeric()
+                        || bytes[at - 1] == b'_'
+                        || bytes[at - 1] == b':');
+                let after = at + needle.len();
+                let after_ok = after >= bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric()
+                        || bytes[after] == b'_'
+                        || bytes[after] == b':');
+                if before_ok && after_ok {
+                    return true;
+                }
+                start = at + 1;
+            }
+            false
+        };
+        contract
+            .aggregates
+            .retain(|a| contains_token(&haystack, &a.name));
         refresh_coverage(&mut contract);
     }
     Ok(contract)
@@ -242,7 +307,7 @@ fn build_contract(
             "--pdb and --debug-info cannot be used together: --pdb is for PE binaries, --debug-info for ELF/Mach-O"
         ));
     }
-    let (format, entries) = analyze_bytes(bytes)?;
+    let (format, entries, library_name, analyze_warnings) = analyze_bytes(bytes)?;
     let exports: Vec<ExportRef> = entries
         .iter()
         .map(|entry| ExportRef {
@@ -259,7 +324,7 @@ fn build_contract(
         .collect();
     // PE signatures come from PDB; ELF/Mach-O from DWARF. Each
     // collector rejects the other format's flag with a clean error.
-    let (signatures, aggregates, debug_kind, debug_origin) = if format == "PE" {
+    let (signatures, mut aggregates, debug_kind, debug_origin, mut warnings) = if format == "PE" {
         if options.debug_info.is_some() {
             return Err(anyhow!(
                 "--debug-info does not apply to PE binaries; use --pdb for PDB signature extraction"
@@ -271,14 +336,22 @@ fn build_contract(
             &exports,
             binary_path,
             options.pdb.as_deref(),
+            &options.public_types,
         )? {
             Some(outcome) => (
                 outcome.signatures,
                 outcome.aggregates,
                 "pdb",
                 outcome.origin,
+                outcome.warnings,
             ),
-            None => (BTreeMap::new(), Vec::new(), "none", "none".to_string()),
+            None => (
+                BTreeMap::new(),
+                Vec::new(),
+                "none",
+                "none".to_string(),
+                Vec::new(),
+            ),
         }
     } else {
         // Reject --pdb for non-PE even though the DWARF collector
@@ -290,6 +363,7 @@ fn build_contract(
                 &exports,
                 binary_path,
                 options.pdb.as_deref(),
+                &options.public_types,
             )?;
         }
         match collect_signatures(
@@ -298,16 +372,72 @@ fn build_contract(
             &exports,
             binary_path,
             options.debug_info.as_deref(),
+            &options.public_types,
         )? {
             Some(outcome) => (
                 outcome.signatures,
                 outcome.aggregates,
                 "dwarf",
                 outcome.origin,
+                outcome.warnings,
             ),
-            None => (BTreeMap::new(), Vec::new(), "none", "none".to_string()),
+            None => (
+                BTreeMap::new(),
+                Vec::new(),
+                "none",
+                "none".to_string(),
+                Vec::new(),
+            ),
         }
     };
+    // Allowlist: suppressed types leave the contract entirely;
+    // public types gain the observable signal.
+    let suppressed_matched: Vec<bool> = options
+        .suppressed_types
+        .iter()
+        .map(|entry| aggregates.iter().any(|a| type_name_matches(entry, &a.name)))
+        .collect();
+    aggregates.retain(|aggregate| {
+        !options
+            .suppressed_types
+            .iter()
+            .any(|entry| type_name_matches(entry, &aggregate.name))
+    });
+    for aggregate in &mut aggregates {
+        if options
+            .public_types
+            .iter()
+            .any(|entry| type_name_matches(entry, &aggregate.name))
+        {
+            aggregate.public_signal = true;
+            aggregate.public_signal_reason = Some("declared with --public-type".to_string());
+        }
+    }
+    // Allowlist entries that matched nothing are never silent:
+    // a typo'd --public-type would otherwise leave the intended
+    // type uncollected (e.g. reachable only via void*) while
+    // looking applied.
+    for entry in &options.public_types {
+        if !aggregates.iter().any(|a| type_name_matches(entry, &a.name)) {
+            warnings.push(format!(
+                "unmatched --public-type '{entry}': no aggregate with that name in debug info; nothing was force-collected for it"
+            ));
+        }
+    }
+    for (entry, matched) in options
+        .suppressed_types
+        .iter()
+        .zip(suppressed_matched.iter())
+    {
+        if !matched {
+            warnings.push(format!(
+                "unmatched --suppress-type '{entry}': no aggregate with that name was collected; nothing was suppressed for it"
+            ));
+        }
+    }
+    warnings.extend(analyze_warnings);
+    warnings.sort();
+    warnings.dedup();
     let symbols = entries
         .into_iter()
         .map(|entry| {
@@ -335,6 +465,7 @@ fn build_contract(
         source: ContractSource {
             file: source_file.to_string(),
             format,
+            library_name,
             debug_info: Some(DebugInfoSummary {
                 kind: debug_kind.to_string(),
                 origin: debug_origin,
@@ -345,10 +476,19 @@ fn build_contract(
                 layouts_resolved: 0,
                 layouts_unresolved_pointer_only: 0,
                 layouts_unresolved_by_value: 0,
+                layouts_by_value_resolved: 0,
+                layouts_by_value_unresolved: 0,
+                layouts_direct_pointer_resolved: 0,
+                layouts_direct_pointer_unresolved: 0,
+                layouts_transitive_resolved: 0,
+                layouts_transitive_unresolved: 0,
+                warnings,
             }),
         },
         symbols,
         aggregates,
+        public_types: options.public_types.clone(),
+        suppressed_types: options.suppressed_types.clone(),
     };
     refresh_coverage(&mut contract);
     Ok(contract)
@@ -396,6 +536,12 @@ fn refresh_coverage(contract: &mut Contract) {
         debug_info.layouts_resolved = layouts.resolved;
         debug_info.layouts_unresolved_pointer_only = layouts.unresolved_pointer_only;
         debug_info.layouts_unresolved_by_value = layouts.unresolved_by_value;
+        debug_info.layouts_by_value_resolved = layouts.by_value_resolved;
+        debug_info.layouts_by_value_unresolved = layouts.by_value_unresolved;
+        debug_info.layouts_direct_pointer_resolved = layouts.direct_pointer_resolved;
+        debug_info.layouts_direct_pointer_unresolved = layouts.direct_pointer_unresolved;
+        debug_info.layouts_transitive_resolved = layouts.transitive_resolved;
+        debug_info.layouts_transitive_unresolved = layouts.transitive_unresolved;
     }
 }
 
@@ -435,10 +581,43 @@ pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "contract.yaml".to_string());
-    let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    // Unpredictable temp name + O_EXCL creation: a pre-planted
+    // symlink at a guessed path is never followed (audit item 27).
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..64 {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
+        tmp = dir.join(format!(
+            ".{file_name}.tmp-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot write '{}'", path.display()));
+            }
+        }
+    }
+    let Some(mut file) = file else {
+        return Err(anyhow!(
+            "cannot write '{}': could not create a temporary file",
+            path.display()
+        ));
+    };
     let write_result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("cannot write '{}'", path.display()))?;
         file.write_all(yaml.as_bytes())
             .with_context(|| format!("cannot write '{}'", path.display()))?;
         file.sync_all()
@@ -446,6 +625,13 @@ pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
         drop(file);
         std::fs::rename(&tmp, path)
             .with_context(|| format!("cannot write '{}'", path.display()))?;
+        // Fsync the directory so the rename itself is durable.
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = std::fs::File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
         Ok(())
     })();
     if write_result.is_err() {
@@ -458,7 +644,44 @@ pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
 ///
 /// Symbols and constants are normalized into deterministic order, so a
 /// hand-edited contract diffs the same as a generated one.
+/// Hard cap on contract size, checked before the YAML parser
+/// allocates anything (audit items 15/21). Real contracts for the
+/// largest libraries measured are single-digit megabytes.
+pub const MAX_CONTRACT_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn parse_contract(yaml: &str) -> Result<Contract> {
+    if yaml.len() > MAX_CONTRACT_BYTES {
+        return Err(anyhow!(
+            "contract is too large: {} bytes (limit {MAX_CONTRACT_BYTES}); refusing to parse",
+            yaml.len()
+        ));
+    }
+    // YAML anchor/alias expansion is bounded before parsing: a
+    // small file must not expand into unbounded memory through
+    // aliases (audit items 15/21). Generated contracts use none.
+    {
+        let bytes = yaml.as_bytes();
+        let (mut anchors, mut aliases) = (0usize, 0usize);
+        for i in 0..bytes.len() {
+            let prev_ok =
+                i == 0 || matches!(bytes[i - 1], b' ' | b'[' | b',' | b':' | b'\n' | b'-');
+            let next_ok = bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if prev_ok && next_ok {
+                match bytes[i] {
+                    b'&' => anchors += 1,
+                    b'*' => aliases += 1,
+                    _ => {}
+                }
+            }
+        }
+        if anchors > 1024 || aliases > 1024 {
+            return Err(anyhow!(
+                "malformed contract: too many YAML anchors/aliases ({anchors} anchors, {aliases} aliases; limit 1024 each)"
+            ));
+        }
+    }
     let mut contract: Contract =
         serde_yaml::from_str(yaml).map_err(|e| anyhow!("malformed contract: {e}"))?;
     if !(MIN_CONTRACT_SCHEMA_VERSION..=CONTRACT_SCHEMA_VERSION).contains(&contract.schema_version) {
@@ -469,6 +692,20 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
             CONTRACT_SCHEMA_VERSION
         ));
     }
+    if !matches!(
+        contract.source.format.as_str(),
+        "ELF" | "PE" | "Mach-O" | "Mach-O (fat)"
+    ) {
+        return Err(anyhow!(
+            "malformed contract: unknown source format '{}'",
+            contract.source.format
+        ));
+    }
+    if contract.public_types.len() > 10_000 || contract.suppressed_types.len() > 10_000 {
+        return Err(anyhow!(
+            "malformed contract: implausibly many allowlist entries"
+        ));
+    }
     if contract.aggregates.len() > 100_000 {
         return Err(anyhow!(
             "contract has {} aggregates; refusing to process more than 100000",
@@ -477,7 +714,23 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
     }
     {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for aggregate in &contract.aggregates {
+        for aggregate in &mut contract.aggregates {
+            // Normalize tier: v4 records it; v3 derives from
+            // by_value (pointer-only -> direct_pointer, disclosed
+            // at verify time).
+            if aggregate.reachability.is_empty() {
+                let tier = aggregate.tier();
+                aggregate.set_tier(tier);
+            } else if Reachability::parse(&aggregate.reachability).is_none() {
+                return Err(anyhow!(
+                    "malformed contract: aggregate '{}' has unknown reachability '{}'",
+                    aggregate.name,
+                    aggregate.reachability
+                ));
+            } else {
+                let tier = aggregate.tier();
+                aggregate.by_value = tier == Reachability::ByValue;
+            }
             if aggregate.name.is_empty()
                 || !matches!(aggregate.kind.as_str(), "struct" | "class" | "union")
             {
@@ -497,7 +750,24 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
                     aggregate.name
                 ));
             }
+            {
+                let mut member_names: BTreeSet<&str> = BTreeSet::new();
+                for member in &aggregate.members {
+                    if !member.name.is_empty() && !member_names.insert(member.name.as_str()) {
+                        return Err(anyhow!(
+                            "malformed contract: aggregate '{}' has duplicate member '{}'",
+                            aggregate.name,
+                            member.name
+                        ));
+                    }
+                }
+            }
             for member in &aggregate.members {
+                if member.name.len() > 65_536 || member.ty.len() > 65_536 {
+                    return Err(anyhow!(
+                        "malformed contract: implausibly long member name/type"
+                    ));
+                }
                 if member.ty.is_empty() || member.declared_type.is_empty() {
                     return Err(anyhow!(
                         "malformed contract: aggregate '{}' has a member with an empty type",
@@ -513,9 +783,52 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
             contract.symbols.len()
         ));
     }
+    {
+        let mut identities: BTreeSet<(String, Option<String>, Option<String>, bool)> =
+            BTreeSet::new();
+        for symbol in &contract.symbols {
+            let identity = (
+                symbol.name.clone(),
+                symbol.arch.clone(),
+                symbol.version.clone(),
+                symbol.default_version,
+            );
+            if !identities.insert(identity) {
+                return Err(anyhow!(
+                    "malformed contract: duplicate symbol '{}'",
+                    symbol.name
+                ));
+            }
+        }
+    }
     for symbol in &mut contract.symbols {
-        if symbol.name.is_empty() {
-            return Err(anyhow!("malformed contract: symbol with empty name"));
+        if symbol.name.is_empty() || symbol.name.len() > 65_536 {
+            return Err(anyhow!(
+                "malformed contract: symbol with empty or implausibly long name"
+            ));
+        }
+        if !matches!(
+            symbol.kind.as_str(),
+            "function" | "object" | "ifunc" | "export" | "version" | "other"
+        ) {
+            return Err(anyhow!(
+                "malformed contract: symbol '{}' has unknown kind '{}'",
+                symbol.name,
+                symbol.kind
+            ));
+        }
+        if !matches!(symbol.binding.as_str(), "global" | "weak" | "unknown") {
+            return Err(anyhow!(
+                "malformed contract: symbol '{}' has unknown binding '{}'",
+                symbol.name,
+                symbol.binding
+            ));
+        }
+        if symbol.constants.len() > 4096 {
+            return Err(anyhow!(
+                "malformed contract: symbol '{}' has implausibly many constants",
+                symbol.name
+            ));
         }
         symbol.constants.sort();
         symbol.constants.dedup();
@@ -587,11 +900,21 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
         if contract.schema_version >= 3 {
             let layouts = LayoutCoverage::of(&contract.aggregates);
             let noexcept = contract_noexcept_coverage(&contract);
+            let tier_mismatch = contract.schema_version >= 4
+                && (debug_info.layouts_by_value_resolved != layouts.by_value_resolved
+                    || debug_info.layouts_by_value_unresolved != layouts.by_value_unresolved
+                    || debug_info.layouts_direct_pointer_resolved
+                        != layouts.direct_pointer_resolved
+                    || debug_info.layouts_direct_pointer_unresolved
+                        != layouts.direct_pointer_unresolved
+                    || debug_info.layouts_transitive_resolved != layouts.transitive_resolved
+                    || debug_info.layouts_transitive_unresolved != layouts.transitive_unresolved);
             if debug_info.aggregates != layouts.aggregates
                 || debug_info.layouts_resolved != layouts.resolved
                 || debug_info.layouts_unresolved_pointer_only != layouts.unresolved_pointer_only
                 || debug_info.layouts_unresolved_by_value != layouts.unresolved_by_value
                 || debug_info.noexcept_known != noexcept.signatures
+                || tier_mismatch
             {
                 return Err(anyhow!(
                     "malformed contract: debug_info layout/noexcept coverage does not match aggregates/signatures"
@@ -639,10 +962,19 @@ pub struct Summary {
     pub suspicious: usize,
     pub compatible: usize,
     pub unchanged: usize,
+    /// Aggregates present on both sides with no layout change.
+    /// Counted separately from `unchanged` (symbol groups) so the
+    /// totals never mix units (audit item 10). Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unchanged_aggregates: usize,
     /// Subset of `breaking` raised by strict mode. Omitted when zero
     /// so default JSON is unchanged.
     #[serde(skip_serializing_if = "is_zero")]
     pub strict_reclassified: usize,
+    /// Transitive (internal) layout changes, counted in
+    /// compatible. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub internal_layout_changes: usize,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -650,10 +982,13 @@ fn is_zero(value: &usize) -> bool {
 }
 
 /// Verify-time policy options (strict verify, v0.3.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyOptions {
     pub strict_signatures: bool,
     pub min_signature_coverage: Option<u8>,
+    /// Verify-time allowlist overrides (reported as such).
+    pub public_types: Vec<String>,
+    pub suppressed_types: Vec<String>,
 }
 
 /// Result of the `--min-signature-coverage` gate on the new binary.
@@ -692,6 +1027,10 @@ pub struct VerifyReport {
     /// Basename recorded in the contract.
     pub contract_file: String,
     pub contract_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_library_name: Option<String>,
     pub signature_coverage: SignatureCoverage,
     pub layout_coverage: LayoutCoveragePair,
     /// noexcept recorded / signed groups, both sides.
@@ -709,6 +1048,10 @@ pub struct VerifyReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_gate: Option<CoverageGate>,
     pub summary: Summary,
+    /// Extraction warnings from contract and new binary, plus
+    /// disclosures (pre-v4 contract, allowlist overrides).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub changes: Vec<Change>,
 }
 
@@ -739,9 +1082,9 @@ pub fn verify_with_all_options(
     options: &ExtractOptions,
     verify_options: &VerifyOptions,
 ) -> Result<VerifyReport> {
-    if verify_options.strict_signatures && contract.schema_version < 3 {
+    if verify_options.strict_signatures && contract.schema_version < 4 {
         anyhow::bail!(
-            "--strict-signatures requires a schema v3 contract (layouts and noexcept), but this contract is schema v{}; re-extract it with a current kawim from a binary with debug info",
+            "--strict-signatures requires a schema v4 contract (reachability tiers and extraction warnings), but this contract is schema v{}; re-extract it with a current kawim from a binary with debug info",
             contract.schema_version
         );
     }
@@ -751,6 +1094,28 @@ pub fn verify_with_all_options(
         );
     }
     let current = extract_with_options(path, None, options)?;
+    if format_family(&contract.source.format) != format_family(&current.source.format) {
+        anyhow::bail!(
+            "format mismatch: contract was extracted from a {} binary ('{}'), but '{}' is {}; verify a binary of the same format, or re-extract the contract",
+            contract.source.format,
+            contract.source.file,
+            path.display(),
+            current.source.format
+        );
+    }
+    let contract_arch_set = contract_arches(contract);
+    let current_arches = contract_arches(&current);
+    if !contract_arch_set.is_empty()
+        && !current_arches.is_empty()
+        && contract_arch_set.is_disjoint(&current_arches)
+    {
+        anyhow::bail!(
+            "architecture mismatch: contract symbols are for {:?}, but '{}' symbols are for {:?}; verify a binary of the same architecture, or re-extract the contract",
+            contract_arch_set,
+            path.display(),
+            current_arches
+        );
+    }
     Ok(compare_contracts_with_options(
         contract,
         &current,
@@ -804,13 +1169,274 @@ fn type_is_unknown(ty: &str) -> bool {
         || ty.contains(", unknown")
 }
 
+/// Position of a compared type, for const-direction semantics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypePosition {
+    Return,
+    Parameter,
+    Member,
+}
+
+/// Strip a qualifier token (`const`/`volatile`) word-aware:
+/// `struct constable` must not strip.
+fn strip_qualifier_token(ty: &str, token: &str) -> String {
+    let mut out = String::with_capacity(ty.len());
+    let mut current = String::new();
+    let flush = |current: &mut String, out: &mut String| {
+        if current != token {
+            out.push_str(current);
+        }
+        current.clear();
+    };
+    for ch in ty.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else {
+            flush(&mut current, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut current, &mut out);
+    crate::signature::collapse_whitespace(&out.replace(" *", "*").replace("* ", "*"))
+}
+
+/// Const slots of a rendered type: base (pointee) const, const
+/// after each pointer star, reference pointee const. Returns
+/// None for shapes the table does not cover (function pointers,
+/// templates with commas) — caller falls back to suspicious.
+struct ConstSlots {
+    base: bool,
+    pointer_consts: Vec<bool>,
+    is_reference: bool,
+    is_array: bool,
+}
+
+fn const_slots(ty: &str) -> Option<ConstSlots> {
+    if ty.contains('(') || ty.contains('<') {
+        return None;
+    }
+    let is_reference = ty.ends_with('&');
+    let is_array = ty.contains('[');
+    // Split into segments by '*'; segment 0 is the base type,
+    // segment i>0 follows the i-th star.
+    let segments: Vec<&str> = ty.split('*').collect();
+    let has_const = |segment: &str| {
+        segment
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "const")
+    };
+    let base = has_const(segments[0]);
+    let pointer_consts: Vec<bool> = segments[1..]
+        .iter()
+        .map(|segment| {
+            // Const belonging to this pointer appears before any
+            // array suffix / reference marker in its segment.
+            let head = segment.split(['[', '&']).next().unwrap_or("");
+            has_const(head)
+        })
+        .collect();
+    Some(ConstSlots {
+        base,
+        pointer_consts,
+        is_reference,
+        is_array,
+    })
+}
+
+/// Classify a const-only (or volatile-only) type difference by
+/// direction and position (design-validation-fixes section 3).
+/// Returns None when the difference is not qualifier-only.
+fn qualifier_only_verdict(
+    label: &str,
+    position: TypePosition,
+    old_ty: &str,
+    old_declared: &str,
+    new_ty: &str,
+    new_declared: &str,
+) -> Option<TypeVerdict> {
+    let strip_both =
+        |ty: &str| strip_qualifier_token(&strip_qualifier_token(ty, "const"), "volatile");
+    if strip_both(old_ty) != strip_both(new_ty)
+        || strip_both(old_declared) != strip_both(new_declared)
+    {
+        return None;
+    }
+    // Volatile difference anywhere: suspicious, never breaking.
+    if strip_qualifier_token(old_ty, "const") != strip_qualifier_token(new_ty, "const") {
+        return Some(TypeVerdict::Suspicious(format!(
+            "{label} volatile qualifier changed: {old_declared} -> {new_declared} (ABI-compatible, observable semantics)"
+        )));
+    }
+    let (Some(old_slots), Some(new_slots)) = (const_slots(old_ty), const_slots(new_ty)) else {
+        return Some(TypeVerdict::Suspicious(format!(
+            "{label} const qualifier changed: {old_declared} -> {new_declared} (ABI-compatible; direction not classified for this type shape)"
+        )));
+    };
+    if old_slots.pointer_consts.len() != new_slots.pointer_consts.len() {
+        return Some(TypeVerdict::Suspicious(format!(
+            "{label} const qualifier changed: {old_declared} -> {new_declared} (ABI-compatible)"
+        )));
+    }
+    let mut suspicious: Vec<String> = Vec::new();
+    let mut compatible: Vec<String> = Vec::new();
+    let stars = old_slots.pointer_consts.len();
+    // Base/pointee const.
+    if old_slots.base != new_slots.base {
+        let added = new_slots.base;
+        if stars >= 2 {
+            suspicious.push("nested-pointer const changed (unsafe conversion)".to_string());
+        } else if stars == 1 || old_slots.is_reference || old_slots.is_array {
+            // Pointee const: direction matters.
+            let widening = match position {
+                TypePosition::Parameter => added,
+                TypePosition::Return => !added,
+                TypePosition::Member => !added,
+            };
+            if widening {
+                compatible.push(format!(
+                    "pointee const {} (widening)",
+                    if added { "added" } else { "removed" }
+                ));
+            } else {
+                suspicious.push(format!(
+                    "pointee const {} (narrowing: callers {})",
+                    if added { "added" } else { "removed" },
+                    match position {
+                        TypePosition::Parameter => "passing const no longer compile",
+                        TypePosition::Return => "can no longer write through the result",
+                        TypePosition::Member => "can no longer assign through the member",
+                    }
+                ));
+            }
+        } else {
+            // Top-level const on a by-value scalar/aggregate.
+            if position == TypePosition::Member && added {
+                suspicious.push("member const added (assignment narrowed)".to_string());
+            } else {
+                compatible.push("top-level const changed (ignored in function type)".to_string());
+            }
+        }
+    }
+    // Pointer-level consts.
+    for (i, (old_c, new_c)) in old_slots
+        .pointer_consts
+        .iter()
+        .zip(new_slots.pointer_consts.iter())
+        .enumerate()
+    {
+        if old_c == new_c {
+            continue;
+        }
+        if i + 1 == stars {
+            // Outermost pointer const: top-level, ignored.
+            if position == TypePosition::Member && *new_c {
+                suspicious.push("member pointer const added".to_string());
+            } else {
+                compatible.push("top-level pointer const changed".to_string());
+            }
+        } else {
+            suspicious.push("nested-pointer const changed (unsafe conversion)".to_string());
+        }
+    }
+    let detail = |notes: &[String]| {
+        format!(
+            "{label} const changed: {old_declared} -> {new_declared} (ABI-compatible; {})",
+            notes.join("; ")
+        )
+    };
+    if !suspicious.is_empty() {
+        Some(TypeVerdict::Suspicious(detail(&suspicious)))
+    } else if !compatible.is_empty() {
+        Some(TypeVerdict::Compatible(detail(&compatible)))
+    } else {
+        // Declared-only const difference (typedef spelling).
+        Some(TypeVerdict::Compatible(format!(
+            "{label} const qualifier changed: {old_declared} -> {new_declared} (ABI-compatible)"
+        )))
+    }
+}
+
+/// Replace aggregate tag names with a placeholder, keeping
+/// keyword, qualifiers, pointer/reference shape, and enum
+/// underlying type: `struct Foo*` and `struct Bar*` normalize
+/// equal (tag rename), `int` and `long` do not (retarget).
+fn normalize_aggregate_tags(ty: &str) -> String {
+    let mut out = String::with_capacity(ty.len());
+    let mut chars = ty.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            let mut word = String::new();
+            word.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_alphanumeric() || next == '_' {
+                    word.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&word);
+            if matches!(word.as_str(), "struct" | "class" | "union" | "enum") {
+                out.push_str(" <tag>");
+                // Skip the qualified tag name: whitespace,
+                // identifiers, and :: separators.
+                {
+                    let mut lookahead = chars.clone();
+                    let mut skipped = String::new();
+                    while let Some(&next) = lookahead.peek() {
+                        if next.is_whitespace() {
+                            skipped.push(next);
+                            lookahead.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    // Qualified name segments.
+                    let mut consumed_name = false;
+                    loop {
+                        let mut segment = String::new();
+                        while let Some(&next) = lookahead.peek() {
+                            if next.is_alphanumeric() || next == '_' {
+                                segment.push(next);
+                                lookahead.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        if segment.is_empty() {
+                            break;
+                        }
+                        consumed_name = true;
+                        skipped.push_str(&segment);
+                        let mut colon = lookahead.clone();
+                        if colon.next() == Some(':') && colon.next() == Some(':') {
+                            skipped.push_str("::");
+                            lookahead = colon;
+                        } else {
+                            break;
+                        }
+                    }
+                    if consumed_name {
+                        chars = lookahead;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    crate::signature::collapse_whitespace(&out)
+}
+
 /// Compare one type pair under the both-differ rule: breaking only
 /// when both the declared and canonical types differ and both sides
 /// are resolved. Identical text is no change even when unresolved
 /// (deliberate trade-off, see design doc); any other difference with
 /// an unresolved side is suspicious, never breaking.
+#[allow(clippy::too_many_arguments)] // old/new type+declared+resolved, label, position
 fn compare_type(
     label: &str,
+    position: TypePosition,
     old_ty: &str,
     old_declared: &str,
     old_resolved: bool,
@@ -827,15 +1453,42 @@ fn compare_type(
         ));
     }
     if old_ty != new_ty && old_declared != new_declared {
+        if let Some(verdict) =
+            qualifier_only_verdict(label, position, old_ty, old_declared, new_ty, new_declared)
+        {
+            return verdict;
+        }
         return TypeVerdict::Breaking(format!(
             "{label} type changed: {old_declared} -> {new_declared}"
         ));
     }
+    if old_ty == new_ty && old_declared != new_declared {
+        if let Some(verdict) =
+            qualifier_only_verdict(label, position, old_ty, old_declared, new_ty, new_declared)
+        {
+            return verdict;
+        }
+    }
     if old_ty != new_ty {
-        // Declared name unchanged, canonical target renamed
-        // internally (e.g. struct tag rename behind a typedef).
-        return TypeVerdict::Compatible(format!(
-            "{label} internal type name changed: {old_ty} -> {new_ty} (declared {old_declared} unchanged)"
+        // Declared name unchanged, canonical target changed.
+        // Only an aggregate tag rename behind the typedef is
+        // compatible (layout diffing judges the aggregate
+        // itself); a scalar retarget (typedef int handle_t ->
+        // typedef long handle_t) is a real ABI change and
+        // breaking, matching the PDB verdict where declared ==
+        // canonical.
+        if let Some(verdict) =
+            qualifier_only_verdict(label, position, old_ty, old_declared, new_ty, new_declared)
+        {
+            return verdict;
+        }
+        if normalize_aggregate_tags(old_ty) == normalize_aggregate_tags(new_ty) {
+            return TypeVerdict::Compatible(format!(
+                "{label} internal type name changed: {old_ty} -> {new_ty} (declared {old_declared} unchanged)"
+            ));
+        }
+        return TypeVerdict::Breaking(format!(
+            "{label} type changed: {old_declared} ({old_ty}) -> {new_declared} ({new_ty})"
         ));
     }
     // Canonical identical, declared differs: typedef rename or
@@ -920,6 +1573,7 @@ fn compare_signatures(
     verdict(
         compare_type(
             "return",
+            TypePosition::Return,
             &old.return_type,
             &old.return_declared_type,
             old.return_type_resolved,
@@ -937,6 +1591,7 @@ fn compare_signatures(
         verdict(
             compare_type(
                 &label,
+                TypePosition::Parameter,
                 &old_p.ty,
                 &old_p.declared_type,
                 old_p.resolved,
@@ -967,11 +1622,23 @@ fn compare_signatures(
         ));
     }
     if !suspicious.is_empty() {
+        let const_only = suspicious
+            .iter()
+            .all(|m| m.contains("const changed") || m.contains("volatile qualifier"));
         out.push((
             "suspicious",
-            "signature_unverifiable",
+            if const_only {
+                "signature_const_changed"
+            } else {
+                "signature_unverifiable"
+            },
             format!(
-                "signature unverifiable: {display} ({})",
+                "signature {}: {display} ({})",
+                if const_only {
+                    "const changed"
+                } else {
+                    "unverifiable"
+                },
                 suspicious.join("; ")
             ),
         ));
@@ -1007,6 +1674,22 @@ fn group_signature<'a>(syms: &[&'a ContractSymbol]) -> Option<&'a Signature> {
 ///
 /// Address-only changes are ignored: layout changes between innocent
 /// rebuilds are not behavior changes.
+fn format_family(format: &str) -> &str {
+    if format.starts_with("Mach-O") {
+        "Mach-O"
+    } else {
+        format
+    }
+}
+
+fn contract_arches(contract: &Contract) -> BTreeSet<String> {
+    contract
+        .symbols
+        .iter()
+        .filter_map(|s| s.arch.clone())
+        .collect()
+}
+
 pub fn compare_contracts(old: &Contract, new: &Contract) -> VerifyReport {
     compare_contracts_with_options(old, new, &VerifyOptions::default())
 }
@@ -1021,6 +1704,67 @@ pub fn compare_contracts_with_options(
     let old_groups = group_symbols(old);
     let new_groups = group_symbols(new);
     let mut changes: Vec<Change> = Vec::new();
+    // Library identity: consumers link/load by SONAME / install
+    // name / DLL name, so a change (or removal) is breaking even
+    // when every symbol is identical. Addition is compatible;
+    // pre-v4 contracts never recorded it, so their absence is
+    // not a change.
+    match (&old.source.library_name, &new.source.library_name) {
+        (Some(a), Some(b)) if a != b => changes.push(Change {
+            severity: "breaking".to_string(),
+            symbol: "(library)".to_string(),
+            arch: None,
+            change: "library_name_changed".to_string(),
+            strict_reclassified: false,
+            detail: format!("library identity changed: {a} -> {b} (SONAME/install name/DLL name; consumers load by this name)"),
+        }),
+        (Some(a), None) => changes.push(Change {
+            severity: "breaking".to_string(),
+            symbol: "(library)".to_string(),
+            arch: None,
+            change: "library_name_changed".to_string(),
+            strict_reclassified: false,
+            detail: format!("library identity removed: {a} -> (none recorded)"),
+        }),
+        (None, Some(b)) if old.schema_version >= 4 => changes.push(Change {
+            severity: "compatible".to_string(),
+            symbol: "(library)".to_string(),
+            arch: None,
+            change: "library_name_added".to_string(),
+            strict_reclassified: false,
+            detail: format!("library identity now recorded: {b}"),
+        }),
+        _ => {}
+    }
+    if format_family(&old.source.format) != format_family(&new.source.format) {
+        changes.push(Change {
+            severity: "breaking".to_string(),
+            symbol: "(library)".to_string(),
+            arch: None,
+            change: "library_format_changed".to_string(),
+            strict_reclassified: false,
+            detail: format!(
+                "format mismatch: contract is {}, new binary is {}",
+                old.source.format, new.source.format
+            ),
+        });
+    }
+    {
+        let old_arches = contract_arches(old);
+        let new_arches = contract_arches(new);
+        if !old_arches.is_empty() && !new_arches.is_empty() && old_arches.is_disjoint(&new_arches) {
+            changes.push(Change {
+                severity: "breaking".to_string(),
+                symbol: "(library)".to_string(),
+                arch: None,
+                change: "architecture_changed".to_string(),
+                strict_reclassified: false,
+                detail: format!(
+                    "architecture mismatch: contract symbols are for {old_arches:?}, new binary symbols are for {new_arches:?}"
+                ),
+            });
+        }
+    }
     let mut unchanged = 0usize;
 
     let push = |severity: &str,
@@ -1203,14 +1947,30 @@ pub fn compare_contracts_with_options(
                             .collect::<Vec<_>>()
                             .join("/")
                     };
+                    // Function/ifunc/export size movement is
+                    // rebuild noise, not ABI (audit item 10);
+                    // object size is consumer-visible and stays
+                    // suspicious.
+                    let object_like = old_syms
+                        .iter()
+                        .any(|s| matches!(s.kind.as_str(), "object" | "version" | "other"));
                     push(
-                        "suspicious",
+                        if object_like {
+                            "suspicious"
+                        } else {
+                            "compatible"
+                        },
                         identity,
                         "size_changed",
                         format!(
-                            "size changed: {} -> {} bytes",
+                            "size changed: {} -> {} bytes{}",
                             fmt(&old_sizes),
-                            fmt(&new_sizes)
+                            fmt(&new_sizes),
+                            if object_like {
+                                ""
+                            } else {
+                                " (function size is not ABI)"
+                            }
                         ),
                         false,
                         &mut changes,
@@ -1263,8 +2023,11 @@ pub fn compare_contracts_with_options(
                     match (group_signature(old_syms), group_signature(new_syms)) {
                         (Some(old_sig), Some(new_sig)) => {
                             for (severity, change, detail) in compare_signatures(old_sig, new_sig) {
-                                let reclassify =
-                                    options.strict_signatures && change == "signature_unverifiable";
+                                let reclassify = options.strict_signatures
+                                    && matches!(
+                                        change,
+                                        "signature_unverifiable" | "signature_const_changed"
+                                    );
                                 let detail = if reclassify {
                                     detail.replacen(
                                         "signature unverifiable:",
@@ -1319,6 +2082,21 @@ pub fn compare_contracts_with_options(
                     }
                 }
 
+                // No double-reporting (audit item 10): when the
+                // signature itself is breaking, the same edit's
+                // size/constants movement is noise, not a second
+                // finding. Without a signature break they stand.
+                if changes[before..]
+                    .iter()
+                    .any(|c| c.severity == "breaking" && c.change.starts_with("signature_"))
+                {
+                    let mut kept: Vec<Change> = changes.drain(before..).collect();
+                    kept.retain(|c| {
+                        !(c.severity == "suspicious"
+                            && matches!(c.change.as_str(), "size_changed" | "constants_removed"))
+                    });
+                    changes.extend(kept);
+                }
                 if changes.len() == before {
                     unchanged += 1;
                 }
@@ -1328,8 +2106,78 @@ pub fn compare_contracts_with_options(
     }
 
     let layout_diff_skipped = old.schema_version < 3;
-    if !layout_diff_skipped {
-        compare_aggregates(old, new, options, &mut changes);
+    let unchanged_aggregates = if layout_diff_skipped {
+        0
+    } else {
+        compare_aggregates(old, new, options, &mut changes)
+    };
+
+    // Warnings: extraction truncations from both sides, plus
+    // disclosures. A truncation is a suspicious record by
+    // default and breaking under strict (the data for a strict
+    // verdict provably does not exist).
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncation_warnings: Vec<String> = Vec::new();
+    for (side, contract) in [("contract", old), ("new binary", new)] {
+        if let Some(debug_info) = &contract.source.debug_info {
+            for warning in &debug_info.warnings {
+                warnings.push(format!("{side}: {warning}"));
+                if warning.contains("truncated") {
+                    truncation_warnings.push(format!("{side}: {warning}"));
+                }
+            }
+        }
+    }
+    if old.schema_version == 3 {
+        warnings.push(
+            "contract predates reachability tiers (schema v3); pointer-only aggregates use direct_pointer handling, transitive distinction unavailable; re-extract for full classification"
+                .to_string(),
+        );
+    }
+    if !options.public_types.is_empty() || !options.suppressed_types.is_empty() {
+        warnings.push(format!(
+            "allowlist overrides applied at verify time: public_types={:?} suppressed_types={:?}",
+            options.public_types, options.suppressed_types
+        ));
+        for entry in &options.public_types {
+            if !old
+                .aggregates
+                .iter()
+                .chain(new.aggregates.iter())
+                .any(|a| type_name_matches(entry, &a.name))
+            {
+                warnings.push(format!(
+                    "unmatched --public-type '{entry}' at verify time: no aggregate with that name in contract or new binary"
+                ));
+            }
+        }
+        for entry in &options.suppressed_types {
+            if !old
+                .aggregates
+                .iter()
+                .chain(new.aggregates.iter())
+                .any(|a| type_name_matches(entry, &a.name))
+            {
+                warnings.push(format!(
+                    "unmatched --suppress-type '{entry}' at verify time: no aggregate with that name in contract or new binary"
+                ));
+            }
+        }
+    }
+    if !truncation_warnings.is_empty() {
+        let strict = options.strict_signatures;
+        changes.push(Change {
+            severity: if strict { "breaking" } else { "suspicious" }.to_string(),
+            symbol: "(debug info)".to_string(),
+            arch: None,
+            change: "extraction_truncated".to_string(),
+            strict_reclassified: strict,
+            detail: format!(
+                "extraction truncated{}: {}",
+                if strict { " in strict mode" } else { "" },
+                truncation_warnings.join("; ")
+            ),
+        });
     }
 
     let severity_rank = |severity: &str| match severity {
@@ -1356,7 +2204,12 @@ pub fn compare_contracts_with_options(
             .filter(|c| c.severity == "compatible")
             .count(),
         unchanged,
+        unchanged_aggregates,
         strict_reclassified: changes.iter().filter(|c| c.strict_reclassified).count(),
+        internal_layout_changes: changes
+            .iter()
+            .filter(|c| c.change == "internal_layout_changed")
+            .count(),
     };
 
     let current_coverage = contract_coverage(new);
@@ -1387,6 +2240,8 @@ pub fn compare_contracts_with_options(
         format: new.source.format.clone(),
         contract_file: old.source.file.clone(),
         contract_format: old.source.format.clone(),
+        library_name: new.source.library_name.clone(),
+        contract_library_name: old.source.library_name.clone(),
         signature_coverage: SignatureCoverage {
             contract: contract_coverage(old),
             current: current_coverage,
@@ -1404,6 +2259,7 @@ pub fn compare_contracts_with_options(
         min_signature_coverage: options.min_signature_coverage,
         coverage_gate,
         summary,
+        warnings,
         changes,
     }
 }
@@ -1412,25 +2268,90 @@ pub fn compare_contracts_with_options(
 /// table: docs/design-struct-layout-noexcept-arm64.md §1, with the
 /// spike amendments (unique-candidate fingerprint pairing; strict
 /// reclassifies resolved→unresolved only).
+/// Effective observability of an aggregate pair: tier is the
+/// max of both sides; observable means by_value tier, a
+/// public-visibility signal on either side, or an allowlist
+/// entry. Suppressed aggregates are excluded entirely.
+struct LayoutPolicy {
+    public_types: Vec<String>,
+    suppressed_types: Vec<String>,
+}
+
+impl LayoutPolicy {
+    fn suppressed(&self, name: &str) -> bool {
+        self.suppressed_types
+            .iter()
+            .any(|entry| type_name_matches(entry, name))
+    }
+    fn observable(&self, old: &Aggregate, new: Option<&Aggregate>) -> bool {
+        // Anonymous aggregates have no identity: they pair by
+        // kind+size only, so a "change" may be two different
+        // anonymous types. Never breaking on their own; the
+        // enclosing named aggregate's member list still diffs.
+        if old.name.contains("<anonymous") {
+            return self
+                .public_types
+                .iter()
+                .any(|entry| type_name_matches(entry, &old.name));
+        }
+        let tier = new.map(|n| old.tier().max(n.tier())).unwrap_or(old.tier());
+        tier == Reachability::ByValue
+            // The header/object signal upgrades direct_pointer
+            // only; transitive aggregates are internal by
+            // construction. An explicit allowlist entry (below)
+            // still upgrades any tier.
+            || (tier == Reachability::DirectPointer
+                && (old.public_signal
+                    || new.map(|n| n.public_signal).unwrap_or(false)))
+            || self
+                .public_types
+                .iter()
+                .any(|entry| type_name_matches(entry, &old.name))
+    }
+    fn tier(&self, old: &Aggregate, new: Option<&Aggregate>) -> Reachability {
+        new.map(|n| old.tier().max(n.tier())).unwrap_or(old.tier())
+    }
+}
+
 fn compare_aggregates(
     old: &Contract,
     new: &Contract,
     options: &VerifyOptions,
     changes: &mut Vec<Change>,
-) {
+) -> usize {
+    let policy = LayoutPolicy {
+        public_types: old
+            .public_types
+            .iter()
+            .chain(new.public_types.iter())
+            .chain(options.public_types.iter())
+            .cloned()
+            .collect(),
+        suppressed_types: old
+            .suppressed_types
+            .iter()
+            .chain(new.suppressed_types.iter())
+            .chain(options.suppressed_types.iter())
+            .cloned()
+            .collect(),
+    };
     let old_by_name: BTreeMap<&str, &Aggregate> = old
         .aggregates
         .iter()
+        .filter(|a| !policy.suppressed(&a.name))
         .map(|a| (a.name.as_str(), a))
         .collect();
     let new_by_name: BTreeMap<&str, &Aggregate> = new
         .aggregates
         .iter()
+        .filter(|a| !policy.suppressed(&a.name))
         .map(|a| (a.name.as_str(), a))
         .collect();
 
+    let pushed = std::cell::Cell::new(0usize);
     let mut push =
         |severity: &str, name: &str, change: &str, detail: String, strict_reclassified: bool| {
+            pushed.set(pushed.get() + 1);
             changes.push(Change {
                 severity: severity.to_string(),
                 symbol: name.to_string(),
@@ -1441,38 +2362,86 @@ fn compare_aggregates(
             });
         };
 
-    // Fingerprint rename pairing for removed/added aggregates:
-    // unique candidate on both sides only; ambiguous pairing is
-    // reported removed+added, never guessed (spike: 17 collision
-    // groups in OpenSSL).
-    let removed: Vec<&Aggregate> = old
-        .aggregates
-        .iter()
+    let removed: Vec<&Aggregate> = old_by_name
+        .values()
+        .copied()
         .filter(|a| !new_by_name.contains_key(a.name.as_str()))
         .collect();
-    let added: Vec<&Aggregate> = new
-        .aggregates
-        .iter()
+    let added: Vec<&Aggregate> = new_by_name
+        .values()
+        .copied()
         .filter(|a| !old_by_name.contains_key(a.name.as_str()))
         .collect();
+
+    // struct <-> class at the same bare name is the same aggregate
+    // with a different keyword (identical layout rules; access
+    // defaults are diffed per member): pair them instead of
+    // reporting removed+added (audit item 27).
+    let bare = |name: &str| {
+        name.split_once(' ')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_else(|| name.to_string())
+    };
     let mut paired_removed: BTreeSet<&str> = BTreeSet::new();
     let mut paired_added: BTreeSet<&str> = BTreeSet::new();
+    let mut kind_pairs: Vec<(&Aggregate, &Aggregate)> = Vec::new();
     for old_agg in &removed {
-        if !old_agg.resolved {
-            continue;
-        }
-        let fingerprint = old_agg.fingerprint();
         let candidates: Vec<&Aggregate> = added
             .iter()
             .copied()
-            .filter(|a| a.resolved && a.fingerprint() == fingerprint)
+            .filter(|a| {
+                bare(&a.name) == bare(&old_agg.name)
+                    && a.kind != old_agg.kind
+                    && matches!(a.kind.as_str(), "struct" | "class")
+                    && matches!(old_agg.kind.as_str(), "struct" | "class")
+            })
             .collect();
-        let reverse: Vec<&Aggregate> = removed
-            .iter()
-            .copied()
-            .filter(|a| a.resolved && a.fingerprint() == fingerprint)
-            .collect();
-        if candidates.len() == 1 && reverse.len() == 1 {
+        if candidates.len() == 1 && !paired_added.contains(candidates[0].name.as_str()) {
+            paired_removed.insert(old_agg.name.as_str());
+            paired_added.insert(candidates[0].name.as_str());
+            kind_pairs.push((old_agg, candidates[0]));
+        }
+    }
+    // Fingerprint rename pairing for removed/added aggregates:
+    // unique candidate on both sides only; ambiguous pairing is
+    // reported removed+added, never guessed (spike: 17 collision
+    // groups in OpenSSL). Grouped by fingerprint first so pairing
+    // is linear, not quadratic (audit item 15).
+    let mut added_by_fingerprint: BTreeMap<String, Vec<&Aggregate>> = BTreeMap::new();
+    for agg in &added {
+        if agg.resolved && !paired_added.contains(agg.name.as_str()) {
+            added_by_fingerprint
+                .entry(agg.fingerprint())
+                .or_default()
+                .push(agg);
+        }
+    }
+    let mut removed_fingerprint_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for agg in &removed {
+        if agg.resolved && !paired_removed.contains(agg.name.as_str()) {
+            *removed_fingerprint_counts
+                .entry(agg.fingerprint())
+                .or_insert(0) += 1;
+        }
+    }
+    for old_agg in &removed {
+        if !old_agg.resolved || paired_removed.contains(old_agg.name.as_str()) {
+            continue;
+        }
+        let fingerprint = old_agg.fingerprint();
+        let candidates: Vec<&Aggregate> = added_by_fingerprint
+            .get(&fingerprint)
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .filter(|a| a.tier() == old_agg.tier())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.len() == 1
+            && removed_fingerprint_counts.get(&fingerprint) == Some(&1)
+            && !paired_added.contains(candidates[0].name.as_str())
+        {
             paired_removed.insert(old_agg.name.as_str());
             paired_added.insert(candidates[0].name.as_str());
             push(
@@ -1492,23 +2461,40 @@ fn compare_aggregates(
             continue;
         }
         if old_agg.resolved {
+            let tier = policy.tier(old_agg, None);
+            let observable = policy.observable(old_agg, None);
             let strict = options.strict_signatures;
-            push(
-                if strict { "breaking" } else { "suspicious" },
-                &old_agg.name,
-                "layout_unverifiable",
+            // Anonymous aggregates have no identity and are never
+            // breaking alone, strict included (audit item 11).
+            let anonymous = old_agg.name.contains("<anonymous") && !observable;
+            let (severity, change, strict_reclassified) = if anonymous {
+                ("suspicious", "layout_unverifiable", false)
+            } else if tier == Reachability::Transitive && !observable {
                 if strict {
-                    format!(
-                        "layout unverifiable in strict mode: {} was resolved in contract, absent in new binary",
-                        old_agg.name
-                    )
+                    ("suspicious", "internal_layout_changed", false)
                 } else {
-                    format!(
-                        "layout unverifiable: {} was resolved in contract, absent in new binary",
-                        old_agg.name
-                    )
-                },
-                strict,
+                    ("compatible", "internal_layout_changed", false)
+                }
+            } else if strict {
+                ("breaking", "layout_unverifiable", true)
+            } else {
+                ("suspicious", "layout_unverifiable", false)
+            };
+            push(
+                severity,
+                &old_agg.name,
+                change,
+                format!(
+                    "layout unverifiable{}: {} was resolved in contract, absent in new binary (reachability: {})",
+                    if strict && strict_reclassified {
+                        " in strict mode"
+                    } else {
+                        ""
+                    },
+                    old_agg.name,
+                    tier.as_str()
+                ),
+                strict_reclassified,
             );
         }
     }
@@ -1525,34 +2511,64 @@ fn compare_aggregates(
         );
     }
 
+    let mut unchanged_aggregates = 0usize;
+    for (old_agg, new_agg) in &kind_pairs {
+        let before = pushed.get();
+        compare_one_aggregate(old_agg, new_agg, options, &policy, &mut push);
+        if pushed.get() == before {
+            unchanged_aggregates += 1;
+        }
+    }
     for (name, old_agg) in &old_by_name {
         let Some(new_agg) = new_by_name.get(name) else {
             continue;
         };
-        compare_one_aggregate(old_agg, new_agg, options, &mut push);
+        let before = pushed.get();
+        compare_one_aggregate(old_agg, new_agg, options, &policy, &mut push);
+        if pushed.get() == before {
+            unchanged_aggregates += 1;
+        }
     }
+    unchanged_aggregates
 }
 
 fn compare_one_aggregate(
     old: &Aggregate,
     new: &Aggregate,
     options: &VerifyOptions,
+    policy: &LayoutPolicy,
     push: &mut dyn FnMut(&str, &str, &str, String, bool),
 ) {
     let name = old.name.as_str();
+    let tier = policy.tier(old, Some(new));
+    let observable = policy.observable(old, Some(new));
     match (old.resolved, new.resolved) {
         (true, false) => {
             let strict = options.strict_signatures;
-            push(
-                if strict { "breaking" } else { "suspicious" },
-                name,
-                "layout_unverifiable",
+            let anonymous = name.contains("<anonymous") && !observable;
+            let (severity, change, strict_reclassified) = if anonymous {
+                ("suspicious", "layout_unverifiable", false)
+            } else if tier == Reachability::Transitive && !observable {
                 if strict {
-                    format!("layout unverifiable in strict mode: {name} resolved in contract, unresolved in new binary")
+                    ("suspicious", "internal_layout_changed", false)
                 } else {
-                    format!("layout unverifiable: {name} resolved in contract, unresolved in new binary")
-                },
-                strict,
+                    ("compatible", "internal_layout_changed", false)
+                }
+            } else if strict {
+                ("breaking", "layout_unverifiable", true)
+            } else {
+                ("suspicious", "layout_unverifiable", false)
+            };
+            push(
+                severity,
+                name,
+                change,
+                format!(
+                    "layout unverifiable{}: {name} resolved in contract, unresolved in new binary (reachability: {})",
+                    if strict_reclassified { " in strict mode" } else { "" },
+                    tier.as_str()
+                ),
+                strict_reclassified,
             );
             return;
         }
@@ -1575,7 +2591,16 @@ fn compare_one_aggregate(
     let mut compatible: Vec<String> = Vec::new();
 
     if old.kind != new.kind {
-        breaking.push(format!("kind changed: {} -> {}", old.kind, new.kind));
+        if matches!(old.kind.as_str(), "struct" | "class")
+            && matches!(new.kind.as_str(), "struct" | "class")
+        {
+            compatible.push(format!(
+                "kind changed: {} -> {} (same layout rules; member access diffed separately)",
+                old.kind, new.kind
+            ));
+        } else {
+            breaking.push(format!("kind changed: {} -> {}", old.kind, new.kind));
+        }
     }
     if let (Some(a), Some(b)) = (old.alignment, new.alignment) {
         if a != b {
@@ -1649,21 +2674,24 @@ fn compare_one_aggregate(
         .iter()
         .filter(|m| !old_members.contains_key(m.name.as_str()))
         .collect();
-    // Rename pairing: unique offset+type match.
+    // Rename pairing: unique offset+type match on both sides,
+    // grouped by key so pairing is linear (audit item 15).
+    let member_key =
+        |m: &crate::signature::AggregateMember| (m.offset, m.bit_offset, m.bit_size, m.ty.clone());
+    let mut added_by_key: BTreeMap<_, Vec<&crate::signature::AggregateMember>> = BTreeMap::new();
+    for m in &added_members {
+        added_by_key.entry(member_key(m)).or_default().push(m);
+    }
+    let mut removed_key_counts: BTreeMap<_, usize> = BTreeMap::new();
+    for m in &removed_members {
+        *removed_key_counts.entry(member_key(m)).or_insert(0) += 1;
+    }
     let mut renamed_old: BTreeSet<&str> = BTreeSet::new();
     let mut renamed_new: BTreeSet<&str> = BTreeSet::new();
     for old_m in &removed_members {
-        let candidates: Vec<_> = added_members
-            .iter()
-            .copied()
-            .filter(|m| {
-                m.offset == old_m.offset
-                    && m.bit_offset == old_m.bit_offset
-                    && m.bit_size == old_m.bit_size
-                    && m.ty == old_m.ty
-            })
-            .collect();
-        if candidates.len() == 1 {
+        let key = member_key(old_m);
+        let candidates = added_by_key.get(&key).cloned().unwrap_or_default();
+        if candidates.len() == 1 && removed_key_counts.get(&key) == Some(&1) {
             renamed_old.insert(old_m.name.as_str());
             renamed_new.insert(candidates[0].name.as_str());
             compatible.push(format!(
@@ -1688,14 +2716,28 @@ fn compare_one_aggregate(
                 suspicious.push(format!("member {} offset unverifiable", old_m.name));
             } else {
                 existing_moved = true;
+                let fmt_off = |m: &crate::signature::AggregateMember| match (
+                    m.offset,
+                    m.bit_offset,
+                    m.bit_size,
+                ) {
+                    (Some(off), Some(bit), Some(width)) => {
+                        format!("byte {off} bit {bit} (width {width})")
+                    }
+                    (Some(off), _, _) => format!("byte {off}"),
+                    _ => "unknown offset".to_string(),
+                };
                 breaking.push(format!(
-                    "member {} offset changed: {:?} -> {:?}",
-                    old_m.name, old_m.offset, new_m.offset
+                    "member {} offset changed: {} -> {}",
+                    old_m.name,
+                    fmt_off(old_m),
+                    fmt_off(new_m)
                 ));
             }
         }
         match compare_type(
             &format!("member {}", old_m.name),
+            TypePosition::Member,
             &old_m.ty,
             &old_m.declared_type,
             old_m.resolved,
@@ -1719,7 +2761,7 @@ fn compare_one_aggregate(
         breaking.push(format!("member removed: {}", old_m.name));
     }
 
-    let by_value = old.by_value || new.by_value;
+    let by_value = observable;
     let size_changed = old.size != new.size;
     if !added_members.is_empty() && removed_members.is_empty() && !existing_moved {
         // Pure append / padding reuse.
@@ -1734,12 +2776,12 @@ fn compare_one_aggregate(
             ));
         } else if by_value {
             breaking.push(format!(
-                "size changed with appended member(s): {:?} -> {:?} bytes (used by value)",
+                "size changed with appended member(s): {:?} -> {:?} bytes (observable layout)",
                 old.size, new.size
             ));
         } else {
             suspicious.push(format!(
-                "size grew with appended member(s): {:?} -> {:?} bytes (pointer-only usage; opacity unproven)",
+                "size grew with appended member(s): {:?} -> {:?} bytes (direct_pointer reachability; opacity unproven)",
                 old.size, new.size
             ));
         }
@@ -1770,35 +2812,92 @@ fn compare_one_aggregate(
         if size_changed && added_members.is_empty() && removed_members.is_empty() {
             if by_value {
                 breaking.push(format!(
-                    "size changed: {:?} -> {:?} bytes (used by value)",
+                    "size changed: {:?} -> {:?} bytes (observable layout)",
                     old.size, new.size
                 ));
             } else {
                 suspicious.push(format!(
-                    "size changed: {:?} -> {:?} bytes (pointer-only usage)",
+                    "size changed: {:?} -> {:?} bytes (direct_pointer reachability)",
                     old.size, new.size
                 ));
             }
         }
     }
 
-    if !breaking.is_empty() {
-        push(
-            "breaking",
-            name,
-            "layout_changed",
-            format!("layout changed: {name} ({})", breaking.join("; ")),
-            false,
-        );
-    }
-    if !suspicious.is_empty() {
-        push(
-            "suspicious",
-            name,
-            "layout_suspicious",
-            format!("layout suspicious: {name} ({})", suspicious.join("; ")),
-            false,
-        );
+    // Severity by reachability tier (design-validation-fixes
+    // 1.5): observable breaking; direct_pointer suspicious
+    // (strict: breaking); transitive compatible/info grouped
+    // as internal layout changes (strict: suspicious).
+    let strict = options.strict_signatures;
+    if name.contains("<anonymous") && !observable {
+        // Never breaking alone (audit item 11): identity is
+        // kind+size only, so even a proven-looking layout delta
+        // may be two different anonymous types.
+        let mut notes = breaking.clone();
+        notes.extend(suspicious.iter().cloned());
+        if !notes.is_empty() {
+            push(
+                "suspicious",
+                name,
+                "layout_suspicious",
+                format!("layout suspicious: {name} ({})", notes.join("; ")),
+                false,
+            );
+        }
+    } else if observable {
+        if !breaking.is_empty() {
+            push(
+                "breaking",
+                name,
+                "layout_changed",
+                format!(
+                    "layout changed: {name} (reachability: {}; {})",
+                    tier.as_str(),
+                    breaking.join("; ")
+                ),
+                false,
+            );
+        }
+        if !suspicious.is_empty() {
+            push(
+                "suspicious",
+                name,
+                "layout_suspicious",
+                format!("layout suspicious: {name} ({})", suspicious.join("; ")),
+                false,
+            );
+        }
+    } else if tier == Reachability::DirectPointer {
+        let mut notes = breaking.clone();
+        notes.extend(suspicious.iter().cloned());
+        if !notes.is_empty() {
+            push(
+                if strict { "breaking" } else { "suspicious" },
+                name,
+                "layout_changed_pointer_only",
+                format!(
+                    "layout changed (direct_pointer reachability{}): {name} ({})",
+                    if strict { ", strict mode" } else { "" },
+                    notes.join("; ")
+                ),
+                strict && !breaking.is_empty(),
+            );
+        }
+    } else {
+        let mut notes = breaking.clone();
+        notes.extend(suspicious.iter().cloned());
+        if !notes.is_empty() {
+            push(
+                if strict { "suspicious" } else { "compatible" },
+                name,
+                "internal_layout_changed",
+                format!(
+                    "internal layout changed (transitive reachability): {name} ({})",
+                    notes.join("; ")
+                ),
+                false,
+            );
+        }
     }
     if breaking.is_empty() && suspicious.is_empty() && !compatible.is_empty() {
         push(
@@ -1818,8 +2917,15 @@ fn layout_coverage_line(report: &VerifyReport) -> String {
     }
     let fmt = |c: &LayoutCoverage| {
         format!(
-            "{}/{} resolved ({} unresolved pointer-only, {} unresolved by-value)",
-            c.resolved, c.aggregates, c.unresolved_pointer_only, c.unresolved_by_value
+            "{}/{} resolved (by-value {}/{}, direct-pointer {}/{}, transitive {}/{} resolved)",
+            c.resolved,
+            c.aggregates,
+            c.by_value_resolved,
+            c.by_value_resolved + c.by_value_unresolved,
+            c.direct_pointer_resolved,
+            c.direct_pointer_resolved + c.direct_pointer_unresolved,
+            c.transitive_resolved,
+            c.transitive_resolved + c.transitive_unresolved
         )
     };
     format!(
@@ -1921,6 +3027,15 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    for warning in &report.warnings {
+        out.push_str(&format!("Warning: {warning}\n"));
+    }
+    if report.summary.internal_layout_changes > 0 {
+        out.push_str(&format!(
+            "Internal layout changes: {}\n",
+            report.summary.internal_layout_changes
+        ));
+    }
     for (severity, title) in [
         ("breaking", "BREAKING"),
         ("suspicious", "SUSPICIOUS"),
@@ -1932,20 +3047,31 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
             .filter(|c| c.severity == severity)
             .collect();
         out.push_str(&format!("\n{title} ({})\n", group.len()));
-        for change in group {
+        // Cap text enumeration (audit item 10): thousands of
+        // records bury the verdict; JSON/markdown stay complete.
+        const TEXT_CHANGE_CAP: usize = 100;
+        for change in group.iter().take(TEXT_CHANGE_CAP) {
             out.push_str(&format!(
                 "  - {}: {}\n",
                 change_label(change),
                 change.detail
             ));
         }
+        if group.len() > TEXT_CHANGE_CAP {
+            out.push_str(&format!(
+                "  - ... and {} more {} change(s) not shown (use --format json for the full list)\n",
+                group.len() - TEXT_CHANGE_CAP,
+                severity
+            ));
+        }
     }
     out.push_str(&format!(
-        "\nSummary: {} breaking, {} suspicious, {} compatible, {} unchanged{}\n",
+        "\nSummary: {} breaking, {} suspicious, {} compatible, {} unchanged symbol group(s), {} unchanged aggregate(s){}\n",
         report.summary.breaking,
         report.summary.suspicious,
         report.summary.compatible,
         report.summary.unchanged,
+        report.summary.unchanged_aggregates,
         summary_suffix(report)
     ));
     out.push_str(&result_line(report));
@@ -1976,6 +3102,15 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
         out.push_str(&line);
         out.push_str(".\n\n");
     }
+    for warning in &report.warnings {
+        out.push_str(&format!("Warning: {}.\n\n", escape(warning)));
+    }
+    if report.summary.internal_layout_changes > 0 {
+        out.push_str(&format!(
+            "Internal layout changes: {}.\n\n",
+            report.summary.internal_layout_changes
+        ));
+    }
     let verdict = if !report.strict_signatures && report.coverage_gate.is_none() {
         if report.has_breaking() {
             "❌ breaking changes found".to_string()
@@ -1988,11 +3123,12 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
         "✅ no breaking changes".to_string()
     };
     out.push_str(&format!(
-        "**{} breaking, {} suspicious, {} compatible, {} unchanged{}** — {}\n",
+        "**{} breaking, {} suspicious, {} compatible, {} unchanged symbol group(s), {} unchanged aggregate(s){}** — {}\n",
         report.summary.breaking,
         report.summary.suspicious,
         report.summary.compatible,
         report.summary.unchanged,
+        report.summary.unchanged_aggregates,
         summary_suffix(report),
         verdict
     ));
@@ -2048,10 +3184,13 @@ mod tests {
             source: ContractSource {
                 file: "libfoo.so".to_string(),
                 format: "ELF".to_string(),
+                library_name: None,
                 debug_info: Some(DebugInfoSummary::none(1)),
             },
             symbols,
             aggregates: Vec::new(),
+            public_types: Vec::new(),
+            suppressed_types: Vec::new(),
         }
     }
 
@@ -2098,7 +3237,8 @@ mod tests {
             vec![
                 ("breaking", "kind_changed"),
                 ("suspicious", "binding_changed"),
-                ("suspicious", "size_changed")
+                // Function size movement is not ABI (audit item 10).
+                ("compatible", "size_changed")
             ]
         );
     }
@@ -2170,7 +3310,7 @@ mod tests {
         symbol.constants = vec![Constant(0x1000), Constant(0xdead_beef)];
         let original = contract(vec![symbol]);
         let yaml = original.to_yaml().unwrap();
-        assert!(yaml.contains("schema_version: 3"), "yaml was:\n{yaml}");
+        assert!(yaml.contains("schema_version: 4"), "yaml was:\n{yaml}");
         assert!(yaml.contains("0xdeadbeef"), "yaml was:\n{yaml}");
         // No absolute paths or timestamps: reproducible output.
         assert!(!yaml.contains("/home/"), "yaml was:\n{yaml}");
@@ -2255,10 +3395,122 @@ symbols:
         )]);
         let new = contract(vec![csym_sig(
             "process",
-            sig("int", &[("input", "char*", "char*", true)]),
+            sig("int", &[("input", "int*", "int*", true)]),
         )]);
         let report = compare_contracts(&old, &new);
         assert_eq!(severities(&report), vec![("breaking", "signature_changed")]);
+    }
+
+    #[test]
+    fn const_only_changes_classified_by_direction() {
+        let case = |old_ret: &str, old_param: &str, new_ret: &str, new_param: &str| {
+            let old = contract(vec![csym_sig(
+                "f",
+                sig(old_ret, &[("p", old_param, old_param, true)]),
+            )]);
+            let new = contract(vec![csym_sig(
+                "f",
+                sig(new_ret, &[("p", new_param, new_param, true)]),
+            )]);
+            severities(&compare_contracts(&old, &new))
+                .into_iter()
+                .map(|(s, c)| {
+                    let s: &'static str = match s {
+                        "breaking" => "breaking",
+                        "suspicious" => "suspicious",
+                        _ => "compatible",
+                    };
+                    let c: &'static str = match c {
+                        "signature_const_changed" => "signature_const_changed",
+                        "signature_changed" => "signature_changed",
+                        _ => "signature_note",
+                    };
+                    (s, c)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Parameter pointee const added: widening, compatible.
+        assert_eq!(
+            case("int", "char*", "int", "const char*"),
+            vec![("compatible", "signature_note")]
+        );
+        // Parameter pointee const removed: narrowing, suspicious.
+        assert_eq!(
+            case("int", "const char*", "int", "char*"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        // Return pointee const added: narrowing, suspicious.
+        assert_eq!(
+            case("char*", "int", "const char*", "int"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        // Return pointee const removed: widening, compatible.
+        assert_eq!(
+            case("const char*", "int", "char*", "int"),
+            vec![("compatible", "signature_note")]
+        );
+        // Top-level const either way: compatible.
+        assert_eq!(
+            case("int", "const int", "int", "int"),
+            vec![("compatible", "signature_note")]
+        );
+        assert_eq!(
+            case("const int", "int", "int", "int"),
+            vec![("compatible", "signature_note")]
+        );
+        // Outermost pointer const: compatible.
+        assert_eq!(
+            case("int", "char* const", "int", "char*"),
+            vec![("compatible", "signature_note")]
+        );
+        // Nested pointer const: suspicious both directions.
+        assert_eq!(
+            case("int", "char**", "int", "const char**"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        assert_eq!(
+            case("int", "const char**", "int", "char**"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        // Reference pointee follows pointee rules.
+        assert_eq!(
+            case("int", "char&", "int", "const char&"),
+            vec![("compatible", "signature_note")]
+        );
+        assert_eq!(
+            case("int", "const char&", "int", "char&"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        // Volatile: suspicious.
+        assert_eq!(
+            case("int", "volatile int*", "int", "int*"),
+            vec![("suspicious", "signature_const_changed")]
+        );
+        // Const plus a real type change stays breaking.
+        assert_eq!(
+            case("int", "const char*", "int", "int*"),
+            vec![("breaking", "signature_changed")]
+        );
+        // Token safety: a type named constable is not const.
+        assert_eq!(
+            case("int", "struct constable*", "int", "struct other*"),
+            vec![("breaking", "signature_changed")]
+        );
+        // Strict promotes suspicious const rows to breaking;
+        // compatible rows stay compatible.
+        let old = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("p", "const char*", "const char*", true)]),
+        )]);
+        let new = contract(vec![csym_sig(
+            "f",
+            sig("int", &[("p", "char*", "char*", true)]),
+        )]);
+        let report = compare_contracts_with_options(&old, &new, &strict());
+        assert_eq!(
+            severities(&report),
+            vec![("breaking", "signature_const_changed")]
+        );
     }
 
     #[test]
@@ -2408,6 +3660,7 @@ symbols:
         VerifyOptions {
             strict_signatures: true,
             min_signature_coverage: None,
+            ..Default::default()
         }
     }
 
@@ -2477,14 +3730,14 @@ symbols:
         assert_eq!(report.summary.strict_reclassified, 0);
 
         // Non-signature suspicious stays suspicious in strict.
-        let mut smaller = csym("f");
-        smaller.size = 32;
+        let mut weaker = csym("f");
+        weaker.binding = "weak".to_string();
         let report = compare_contracts_with_options(
             &contract(vec![csym("f")]),
-            &contract(vec![smaller]),
+            &contract(vec![weaker]),
             &strict(),
         );
-        assert_eq!(severities(&report), vec![("suspicious", "size_changed")]);
+        assert_eq!(severities(&report), vec![("suspicious", "binding_changed")]);
         assert!(!report.has_breaking());
     }
 
@@ -2507,6 +3760,7 @@ symbols:
             let options = VerifyOptions {
                 strict_signatures: false,
                 min_signature_coverage: Some(threshold),
+                ..Default::default()
             };
             compare_contracts_with_options(&make(total, total), &make(signed, total), &options)
         };
@@ -2554,6 +3808,7 @@ symbols:
         let options = VerifyOptions {
             strict_signatures: true,
             min_signature_coverage: Some(50),
+            ..Default::default()
         };
         let report = compare_contracts_with_options(&with, &without, &options);
         let json = serde_json::to_value(&report).unwrap();
@@ -2629,6 +3884,10 @@ symbols: []
             size: Some(8),
             alignment: None,
             by_value: true,
+            reachability: "by_value".to_string(),
+            public_signal: false,
+            public_signal_reason: None,
+            decl_file: None,
             resolved: true,
             bases: Vec::new(),
             members: members
