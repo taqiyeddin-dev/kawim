@@ -11,7 +11,10 @@ fn workflow(name: &str) -> String {
     let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), ".github", "workflows", name]
         .iter()
         .collect();
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    // Normalize CRLF: Windows checkouts may rewrite line endings.
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// The block of lines belonging to job `job` (from `  <job>:` up to
