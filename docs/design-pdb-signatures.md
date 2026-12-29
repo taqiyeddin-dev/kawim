@@ -1097,6 +1097,7 @@ data-model or pre-existing DWARF behavior, none a PDB-reading error:
    PDB `struct anon_point_t`.
 6. `use_widget` parameter: DWARF `struct Widget*` (unqualified,
    pre-existing DWARF rendering) vs PDB `struct demo::Widget*`.
+   (Resolved in local v0.6.0: DWARF names are namespace-qualified.)
 
 Amendment: the equivalence test asserts canonical equality modulo
 exactly this enumerated list (each entry justified in the test), not
@@ -1104,7 +1105,8 @@ byte equality across data models. Contracts remain per-lineage.
 
 ### Still unverified (Windows CI / MSVC)
 
-MSVC record shapes vs clang-cl; OMAP remapping on a real MSVC
+Update: MSVC record shapes are now CI-regenerated and asserted on
+Windows (PR #9 onward). Still unverified: OMAP remapping on a real MSVC
 optimized DLL (lld emits no OMAP); incremental-link age pair;
 MSVC unnamed-aggregate spellings; whether an MSVC-produced fixture
 pair may be checked in (licensing) or must be CI-regenerated;
