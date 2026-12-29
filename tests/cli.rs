@@ -156,13 +156,23 @@ fn extract_then_verify_self_is_ok() {
 fn verify_missing_symbol_is_breaking_exit_2() {
     let dir = temp_dir("verify-breaking");
     let contract = dir.join("fake.contract.yaml");
+    // The contract format must match the test binary's own format:
+    // verify rejects format mismatches with exit 1 (audit item 3).
+    let format = if cfg!(target_os = "windows") {
+        "PE"
+    } else if cfg!(target_os = "macos") {
+        "Mach-O"
+    } else {
+        "ELF"
+    };
     std::fs::write(
         &contract,
-        "\
+        format!(
+            "\
 schema_version: 1
 tool: kawim
 tool_version: 0.2.0
-source: {file: libfoo.so, format: ELF}
+source: {{file: libfoo.so, format: {format}}}
 symbols:
 - name: kawim_fake_missing_symbol
   kind: function
@@ -171,6 +181,7 @@ symbols:
   size: 16
   constants: []
 ",
+        ),
     )
     .unwrap();
     let exe = std::env::current_exe().unwrap();
