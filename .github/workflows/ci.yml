@@ -1,8 +1,18 @@
 name: CI
 
 on:
+  # Push runs on main only; pull_request covers branches. Running
+  # both for one commit queues duplicate macOS jobs on scarce
+  # runners (audit item 8).
   push:
+    branches: [main]
   pull_request:
+  # Reusable: release.yml and publish-crates.yml call this suite and
+  # gate publishing on all three platforms succeeding (audit item 7).
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -13,9 +23,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Format check
         run: cargo fmt --check
@@ -32,3 +43,16 @@ jobs:
         env:
           KAWIM_REQUIRE_MSVC_FIXTURES: ${{ matrix.os == 'windows-latest' && '1' || '' }}
         run: cargo test
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
