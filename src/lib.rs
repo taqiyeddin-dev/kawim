@@ -320,7 +320,10 @@ const UNKNOWN_SIZE_SCAN_CAP: usize = 512;
 /// Trivial values are excluded: immediates with magnitude <= 255
 /// (small counts, offsets, -1, ...) are noise for contract diffing.
 /// Memory displacements are *not* collected — they are mostly layout
-/// addresses that change between innocent rebuilds. Decoding stops at
+/// addresses that change between innocent rebuilds. The exception is
+/// `lea` with a register base: there the displacement is address
+/// arithmetic, a behavioral constant like an immediate (RIP-relative
+/// `lea` stays excluded — that is a layout address). Decoding stops at
 /// the first invalid instruction; when `stop_at_ret` is set (unknown
 /// function size), it also stops after the first `ret`/`int3`.
 fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>, bool) {
@@ -331,6 +334,17 @@ fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>,
         let instr = decoder.decode();
         if instr.is_invalid() {
             break;
+        }
+        if instr.mnemonic() == Mnemonic::Lea
+            && instr.memory_base() != iced_x86::Register::RIP
+            && instr.memory_base() != iced_x86::Register::EIP
+            && instr.memory_base() != iced_x86::Register::None
+        {
+            let value = instr.memory_displacement64();
+            let signed = value as i64;
+            if value > 255 && !(-255..0).contains(&signed) {
+                found.insert(value);
+            }
         }
         for i in 0..instr.op_count() {
             match instr.op_kind(i) {
@@ -873,6 +887,20 @@ mod tests {
         code.push(0xc3);
         assert_eq!(extract_constants(&code, 64, false).0.len(), MAX_CONSTANTS);
         assert!(extract_constants(&code, 64, false).1);
+    }
+
+    #[test]
+    fn lea_displacement_is_a_constant_but_memory_displacement_is_not() {
+        // lea rax, [rdi + 0x12345678] ; ret  -- address arithmetic,
+        // the displacement is a behavioral constant.
+        let lea = [0x48, 0x8d, 0x87, 0x78, 0x56, 0x34, 0x12, 0xc3];
+        assert_eq!(extract_constants(&lea, 64, false).0, vec![0x1234_5678]);
+        // mov rax, [rdi + 0x12345678] ; ret -- layout offset, excluded.
+        let mov = [0x48, 0x8b, 0x87, 0x78, 0x56, 0x34, 0x12, 0xc3];
+        assert!(extract_constants(&mov, 64, false).0.is_empty());
+        // lea rax, [rip + 0x12345678] ; ret -- layout address, excluded.
+        let rip = [0x48, 0x8d, 0x05, 0x78, 0x56, 0x34, 0x12, 0xc3];
+        assert!(extract_constants(&rip, 64, false).0.is_empty());
     }
 
     #[test]
