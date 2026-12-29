@@ -91,10 +91,16 @@ fn release_build_needs_three_platform_ci() {
     assert!(!build.contains("always()"));
     let publish = job_block(&yaml, "publish");
     assert!(
-        publish.contains("needs: build"),
-        "release publish job must need the builds (transitively the tests)"
+        publish.contains("needs: [test, build]"),
+        "release publish job must need the test gate and the builds"
     );
-    assert!(!publish.contains("always()"));
+    // Partial archive publishing is allowed only behind a successful
+    // three-platform test gate: one platform that cannot acquire a
+    // runner must not block the archives that did build.
+    assert!(
+        publish.contains("always() && needs.test.result == 'success'"),
+        "release publish must require the test gate to have succeeded"
+    );
 }
 
 #[test]

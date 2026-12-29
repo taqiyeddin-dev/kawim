@@ -5,6 +5,17 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.6.1 — 2026-12-29
+
+- **`lea` displacement constants** (behavior change): a large
+  displacement in `lea` with a register base is now collected as a
+  behavioral constant, like an immediate — previously
+  `lea 0xdead0002(%rdi)` recorded `constants: []`. Memory-access
+  displacements and RIP-relative `lea` remain excluded as layout
+  noise. Contracts extracted with earlier versions may gain
+  constants on re-extraction; a changed `lea` displacement now
+  reports as a constants change instead of passing silently.
+
 ## 0.6.0 — 2026-12-29
 
 - **Publishing is gated on three-platform CI** (process fix, no

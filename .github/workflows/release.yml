@@ -99,7 +99,11 @@ jobs:
 
   publish:
     name: publish GitHub Release
-    needs: build
+    needs: [test, build]
+    # Attach whatever archives built: a single platform that cannot
+    # acquire a runner must not block the others. The three-platform
+    # test gate above must still have succeeded.
+    if: ${{ always() && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,13 +129,23 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           awk -v version="${version}" '
-            $0 == "## " version { capture = 1; next }
+            index($0, "## " version) == 1 { capture = 1; next }
             capture && /^## / { exit }
             capture { print }
           ' CHANGELOG.md > release-notes.md
           if [ ! -s release-notes.md ]; then
             echo "No CHANGELOG section found for ${version}" >&2
             exit 1
+          fi
+          count="$(ls dist/kawim-* | wc -l)"
+          if [ "${count}" -lt 4 ]; then
+            {
+              echo
+              echo "Note: only ${count} of 4 platform archives are attached."
+              echo "The missing build could not acquire a GitHub-hosted runner"
+              echo "despite repeated attempts. The crate is available on"
+              echo "crates.io (\`cargo install kawim\`)."
+            } >> release-notes.md
           fi
           cat release-notes.md
 
