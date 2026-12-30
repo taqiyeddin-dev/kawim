@@ -20,7 +20,7 @@ use crate::dwarf::{collect_signatures, ExportRef};
 use crate::signature::{
     strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage, Reachability, Signature,
 };
-use crate::{analyze_bytes, read_input_capped};
+use crate::{analyze_bytes, read_file_capped, read_input_capped, sanitize_terminal};
 
 /// Current contract schema version written by `extract`.
 /// v3 adds aggregate layouts and noexcept; v4 adds reachability
@@ -205,7 +205,7 @@ pub struct Contract {
 impl Contract {
     /// Serialize to deterministic YAML with a short header comment.
     pub fn to_yaml(&self) -> Result<String> {
-        let body = serde_yaml::to_string(self).context("cannot serialize contract")?;
+        let body = yaml_serde::to_string(self).context("cannot serialize contract")?;
         Ok(format!(
             "# kawim behavioral contract (schema v{})\n\
              # Deterministic snapshot of a binary's exported interface.\n\
@@ -617,6 +617,12 @@ pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
             path.display()
         ));
     };
+    // Preserve an existing target's permissions across the rename:
+    // the temp file is created with default mode, so without this
+    // an atomic rewrite silently widens/narrows access (m5).
+    if let Ok(existing) = std::fs::metadata(path) {
+        let _ = file.set_permissions(existing.permissions());
+    }
     let write_result = (|| -> Result<()> {
         file.write_all(yaml.as_bytes())
             .with_context(|| format!("cannot write '{}'", path.display()))?;
@@ -649,11 +655,86 @@ pub fn write_contract_atomic(path: &Path, yaml: &str) -> Result<()> {
 /// largest libraries measured are single-digit megabytes.
 pub const MAX_CONTRACT_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum YAML nesting depth accepted in a contract. Generated
+/// contracts nest about six levels (contract → symbols → signature
+/// → parameters). The YAML parser's cost grows quadratically (and
+/// its stack use linearly) with nesting depth, so depth is bounded
+/// by a cheap linear pre-scan before parsing (M2).
+pub const MAX_CONTRACT_NESTING_DEPTH: usize = 128;
+
+/// Cheap linear nesting-depth estimate for YAML text: flow
+/// collections (`[`/`{`) and block indentation. Brackets inside
+/// single/double-quoted scalars and after `#` comments do not
+/// count. This is a bound for rejecting hostile input, not a
+/// parser: it may overestimate for exotic-but-valid YAML, which is
+/// why the limit sits far above generated-contract depth.
+fn yaml_nesting_depth(yaml: &str) -> usize {
+    let mut max_depth = 0usize;
+    let mut flow_depth = 0usize;
+    for line in yaml.lines() {
+        // Block nesting: indentation in units of two spaces, plus
+        // sequence dashes. Only meaningful outside flow collections.
+        if flow_depth == 0 {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let block_depth = indent / 2 + 1;
+            max_depth = max_depth.max(block_depth);
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\'' if !in_double => {
+                    // '' is an escaped quote inside single quotes.
+                    if in_single && chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        in_single = !in_single;
+                    }
+                }
+                '"' if !in_single => in_double = !in_double,
+                '\\' if in_double => {
+                    chars.next();
+                }
+                '#' if !in_single && !in_double => break,
+                '[' | '{' if !in_single && !in_double => {
+                    flow_depth += 1;
+                    max_depth = max_depth.max(flow_depth + 1);
+                }
+                ']' | '}' if !in_single && !in_double => {
+                    flow_depth = flow_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    max_depth
+}
+
+/// Load and parse a contract file with a bounded read: special
+/// files and oversized contracts are rejected before allocation
+/// (M1), never read unbounded on a metadata-length promise.
+pub fn load_contract(path: &Path) -> Result<Contract> {
+    let bytes = read_file_capped(path, MAX_CONTRACT_BYTES as u64, "contract")
+        .with_context(|| format!("cannot read contract '{}'", path.display()))?;
+    let yaml = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("contract '{}' is not valid UTF-8", path.display()))?;
+    parse_contract(&yaml).with_context(|| format!("invalid contract '{}'", path.display()))
+}
+
 pub fn parse_contract(yaml: &str) -> Result<Contract> {
     if yaml.len() > MAX_CONTRACT_BYTES {
         return Err(anyhow!(
             "contract is too large: {} bytes (limit {MAX_CONTRACT_BYTES}); refusing to parse",
             yaml.len()
+        ));
+    }
+    // Nesting depth is bounded before parsing: deeply nested YAML
+    // makes the parser quadratic and risks stack exhaustion (M2).
+    let depth = yaml_nesting_depth(yaml);
+    if depth > MAX_CONTRACT_NESTING_DEPTH {
+        return Err(anyhow!(
+            "malformed contract: YAML nesting depth {depth} exceeds the limit of {MAX_CONTRACT_NESTING_DEPTH}; refusing to parse"
         ));
     }
     // YAML anchor/alias expansion is bounded before parsing: a
@@ -683,7 +764,7 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
         }
     }
     let mut contract: Contract =
-        serde_yaml::from_str(yaml).map_err(|e| anyhow!("malformed contract: {e}"))?;
+        yaml_serde::from_str(yaml).map_err(|e| anyhow!("malformed contract: {e}"))?;
     if !(MIN_CONTRACT_SCHEMA_VERSION..=CONTRACT_SCHEMA_VERSION).contains(&contract.schema_version) {
         return Err(anyhow!(
             "unsupported contract schema_version {} (this kawim understands versions {} through {})",
@@ -2385,17 +2466,27 @@ fn compare_aggregates(
     let mut paired_removed: BTreeSet<&str> = BTreeSet::new();
     let mut paired_added: BTreeSet<&str> = BTreeSet::new();
     let mut kind_pairs: Vec<(&Aggregate, &Aggregate)> = Vec::new();
+    // Indexed by bare name so pairing is linear, not
+    // removed x added (m1).
+    let mut added_by_bare: BTreeMap<String, Vec<&Aggregate>> = BTreeMap::new();
+    for agg in &added {
+        if matches!(agg.kind.as_str(), "struct" | "class") {
+            added_by_bare.entry(bare(&agg.name)).or_default().push(agg);
+        }
+    }
     for old_agg in &removed {
-        let candidates: Vec<&Aggregate> = added
-            .iter()
-            .copied()
-            .filter(|a| {
-                bare(&a.name) == bare(&old_agg.name)
-                    && a.kind != old_agg.kind
-                    && matches!(a.kind.as_str(), "struct" | "class")
-                    && matches!(old_agg.kind.as_str(), "struct" | "class")
+        if !matches!(old_agg.kind.as_str(), "struct" | "class") {
+            continue;
+        }
+        let candidates: Vec<&Aggregate> = added_by_bare
+            .get(&bare(&old_agg.name))
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .filter(|a| a.kind != old_agg.kind)
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         if candidates.len() == 1 && !paired_added.contains(candidates[0].name.as_str()) {
             paired_removed.insert(old_agg.name.as_str());
             paired_added.insert(candidates[0].name.as_str());
@@ -3012,7 +3103,10 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{} ({}) against contract from {} ({})\n",
-        report.file, report.format, report.contract_file, report.contract_format
+        sanitize_terminal(&report.file),
+        sanitize_terminal(&report.format),
+        sanitize_terminal(&report.contract_file),
+        sanitize_terminal(&report.contract_format)
     ));
     out.push_str(&format!(
         "Signatures: {}/{} exported functions in contract, {}/{} in new binary\n",
@@ -3028,7 +3122,7 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
         out.push('\n');
     }
     for warning in &report.warnings {
-        out.push_str(&format!("Warning: {warning}\n"));
+        out.push_str(&format!("Warning: {}\n", sanitize_terminal(warning)));
     }
     if report.summary.internal_layout_changes > 0 {
         out.push_str(&format!(
@@ -3053,8 +3147,8 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
         for change in group.iter().take(TEXT_CHANGE_CAP) {
             out.push_str(&format!(
                 "  - {}: {}\n",
-                change_label(change),
-                change.detail
+                sanitize_terminal(&change_label(change)),
+                sanitize_terminal(&change.detail)
             ));
         }
         if group.len() > TEXT_CHANGE_CAP {
@@ -3082,7 +3176,11 @@ pub fn render_verify_text(report: &VerifyReport) -> String {
 /// Markdown verify report (`--format markdown`), for sharing in issues
 /// and pull requests.
 pub fn render_verify_markdown(report: &VerifyReport) -> String {
-    let escape = |text: &str| text.replace('|', "\\|").replace('`', "'");
+    let escape = |text: &str| {
+        sanitize_terminal(text)
+            .replace('|', "\\|")
+            .replace('`', "'")
+    };
     let mut out = String::new();
     out.push_str(&format!(
         "# kawim verify: `{}` against contract from `{}`\n\n",

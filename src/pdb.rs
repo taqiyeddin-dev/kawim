@@ -32,6 +32,7 @@ use pdb::{FallibleIterator, PrimitiveKind, SymbolData, TypeData, TypeIndex};
 
 use crate::dwarf::merge_aggregate;
 use crate::dwarf::ExportRef;
+use crate::read_file_capped;
 use crate::signature::{
     collapse_whitespace, Aggregate, AggregateBase, AggregateMember, Parameter, Quals, Reachability,
     Signature, SignatureMap, TypeExpr,
@@ -367,16 +368,8 @@ fn load_and_match(
     exports: &[ExportRef],
     forced_types: &[String],
 ) -> Result<(SignatureMap, Vec<Aggregate>, Vec<String>)> {
-    let metadata = std::fs::metadata(pdb_path)
-        .with_context(|| format!("cannot read PDB '{}'", pdb_path.display()))?;
-    if metadata.len() > MAX_DEBUG_BYTES {
-        return Err(anyhow!(
-            "PDB '{}' is {} bytes (limit {MAX_DEBUG_BYTES})",
-            pdb_path.display(),
-            metadata.len()
-        ));
-    }
-    let bytes = std::fs::read(pdb_path)
+    // Bounded read on the opened handle; special files rejected (M1).
+    let bytes = read_file_capped(pdb_path, MAX_DEBUG_BYTES, "PDB")
         .with_context(|| format!("cannot read PDB '{}'", pdb_path.display()))?;
 
     // The `pdb` crate is memory-safe but contains `unreachable!()`

@@ -17,8 +17,8 @@ mod signature;
 
 pub use contract::{
     compare_contracts, compare_contracts_with_options, contract_coverage, contract_layout_coverage,
-    contract_noexcept_coverage, extract, extract_bytes, extract_with_options, parse_contract,
-    render_verify_markdown, render_verify_text, verify, verify_with_all_options,
+    contract_noexcept_coverage, extract, extract_bytes, extract_with_options, load_contract,
+    parse_contract, render_verify_markdown, render_verify_text, verify, verify_with_all_options,
     verify_with_options, write_contract_atomic, Change, Constant, Contract, ContractSource,
     ContractSymbol, CoverageGate, ExtractOptions, LayoutCoveragePair, SignatureCoverage, Summary,
     VerifyOptions, VerifyReport, CONTRACT_SCHEMA_VERSION, MAX_CONTRACT_BYTES,
@@ -166,16 +166,104 @@ pub fn inspect_with_options(
 pub const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) fn read_input_capped(path: &Path) -> Result<Vec<u8>> {
+    read_file_capped(path, MAX_INPUT_BYTES, "input")
+}
+
+/// Read a regular file with a hard size cap, enforced on the opened
+/// handle with a bounded read (`take(limit + 1)`), never by trusting
+/// a metadata length checked before an unbounded read. Special
+/// files (`/dev/zero`, FIFOs, devices) report length 0 in metadata
+/// but produce unbounded data, so non-regular files are rejected
+/// outright and the read itself is bounded even if the file grows
+/// or is swapped between the check and the read.
+pub(crate) fn read_file_capped(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    // Reject non-regular files before opening: opening a FIFO for
+    // reading blocks until a writer appears.
     let metadata =
         std::fs::metadata(path).with_context(|| format!("cannot read '{}'", path.display()))?;
-    if metadata.len() > MAX_INPUT_BYTES {
+    if !metadata.is_file() {
         return Err(anyhow!(
-            "input '{}' is too large: {} bytes (limit {MAX_INPUT_BYTES})",
+            "{what} '{}' is not a regular file; refusing to read it",
+            path.display()
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(anyhow!(
+            "{what} '{}' is too large: {} bytes (limit {limit})",
             path.display(),
             metadata.len()
         ));
     }
-    std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK so a path swapped for a FIFO after the check above
+    // cannot block the open. Harmless for regular files.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o4000); // O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0004); // O_NONBLOCK
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("cannot read '{}'", path.display()))?;
+    // Re-check on the handle actually being read (swap race).
+    let handle_metadata = file
+        .metadata()
+        .with_context(|| format!("cannot read '{}'", path.display()))?;
+    if !handle_metadata.is_file() {
+        return Err(anyhow!(
+            "{what} '{}' is not a regular file; refusing to read it",
+            path.display()
+        ));
+    }
+    if handle_metadata.len() > limit {
+        return Err(anyhow!(
+            "{what} '{}' is too large: {} bytes (limit {limit})",
+            path.display(),
+            handle_metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read '{}'", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(anyhow!(
+            "{what} '{}' is too large: more than {limit} bytes (limit {limit})",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Escape control characters in untrusted text (symbol names, file
+/// names, type names from a binary or contract) for terminal and
+/// markdown output. Raw ESC/OSC sequences in a crafted symbol name
+/// could otherwise inject terminal hyperlinks, colors, or forged
+/// report lines. Printable Unicode is kept; C0/C1 controls, DEL,
+/// line/paragraph separators, and bidi overrides become visible
+/// `\u{...}` escapes. JSON output does not need this (serde_json
+/// already escapes controls).
+pub fn sanitize_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 0x20
+            || (0x7f..=0x9f).contains(&cp)
+            || matches!(cp, 0x2028 | 0x2029 | 0x202a..=0x202e | 0x2066..=0x2069)
+        {
+            out.push_str(&format!("\\u{{{cp:x}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Inspect exported symbols from raw bytes. `file` in the report is empty;
