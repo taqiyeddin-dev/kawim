@@ -5,6 +5,34 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.6.2 — 2026-12-30
+
+- **Security audit fixes** (behavior changes noted): inputs,
+  contracts, PDB files, and external DWARF/dSYM files are now read
+  with a bounded read on the opened handle and non-regular files
+  (e.g. `/dev/zero`, FIFOs) are rejected instead of being read
+  unbounded on a metadata-length promise. Symbol names and other
+  untrusted text are escaped for control characters in text and
+  markdown reports (terminal escape injection); JSON is unchanged.
+  Contracts with excessive YAML nesting depth are rejected by a
+  linear pre-check before parsing. Compressed DWARF sections share
+  one total decompressed-size budget and no longer pre-allocate
+  the claimed size. Struct/class aggregate pairing is indexed
+  instead of quadratic. Atomic contract writes preserve an
+  existing file's permissions. The deprecated `serde_yaml`
+  dependency is replaced by the maintained `yaml_serde`;
+  contract output is byte-identical for existing fixtures.
+  Publishing workflows: manual dispatch must run from a version
+  tag ref, checkouts no longer persist credentials, the
+  `cargo-audit` version is pinned, and the missing-archive
+  release note no longer asserts an unverified cause. No
+  classification verdict changes: the same binaries produce the
+  same compatible/suspicious/breaking results; only hostile or
+  malformed inputs that previously hung, exhausted memory, or
+  injected terminal escapes are now rejected or escaped.
+  `noexcept` remains unrecorded (0/N coverage) and ARM64
+  constants remain unimplemented, as before.
+
 ## 0.6.1 — 2026-12-29
 
 - **`lea` displacement constants** (behavior change): a large

@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// kawim — See Beyond the Binary.
@@ -171,21 +171,25 @@ fn run() -> Result<u8> {
                 kawim::inspect_with_options(&path, filter.as_deref(), signatures, &options)?;
             if let Some(info) = &report.debug_info {
                 for warning in &info.warnings {
-                    write_stderr(&format!("warning: {warning}"));
+                    write_stderr(&format!("warning: {}", kawim::sanitize_terminal(warning)));
                 }
             }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
-                let mut text = format!("{} ({})\n", report.file, report.format);
+                let mut text = format!(
+                    "{} ({})\n",
+                    kawim::sanitize_terminal(&report.file),
+                    kawim::sanitize_terminal(&report.format)
+                );
                 text.push_str(&format!("{} exported symbol(s)\n", report.count));
                 if let Some(debug_info) = &report.debug_info {
                     text.push_str(&format!(
                         "Signatures: {}/{} exported functions (debug info: {}, {}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}\n",
                         debug_info.signatures,
                         debug_info.functions,
-                        debug_info.kind,
-                        debug_info.origin,
+                        kawim::sanitize_terminal(&debug_info.kind),
+                        kawim::sanitize_terminal(&debug_info.origin),
                         debug_info.layouts_resolved,
                         debug_info.aggregates,
                         debug_info.noexcept_known,
@@ -205,14 +209,20 @@ fn run() -> Result<u8> {
                     };
                     text.push_str(&format!(
                         "  {:#018x}  {:>8}  {:<8} {:<6} {}{}{}\n",
-                        s.address, s.size, s.kind, s.binding, s.name, version, arch
+                        s.address,
+                        s.size,
+                        kawim::sanitize_terminal(&s.kind),
+                        kawim::sanitize_terminal(&s.binding),
+                        kawim::sanitize_terminal(&s.name),
+                        kawim::sanitize_terminal(&version),
+                        kawim::sanitize_terminal(&arch)
                     ));
                     if let Some(sig) = &s.signature {
                         text.push_str(&format!(
                             "      {} [{} via {}]\n",
-                            sig.display(),
-                            sig.source,
-                            sig.matched_by
+                            kawim::sanitize_terminal(&sig.display()),
+                            kawim::sanitize_terminal(&sig.source),
+                            kawim::sanitize_terminal(&sig.matched_by)
                         ));
                     }
                 }
@@ -239,7 +249,7 @@ fn run() -> Result<u8> {
             let contract = kawim::extract_with_options(&path, filter.as_deref(), &options)?;
             if let Some(info) = &contract.source.debug_info {
                 for warning in &info.warnings {
-                    write_stderr(&format!("warning: {warning}"));
+                    write_stderr(&format!("warning: {}", kawim::sanitize_terminal(warning)));
                 }
             }
             let yaml = contract.to_yaml()?;
@@ -258,7 +268,7 @@ fn run() -> Result<u8> {
                     write_stderr(&format!(
                         "wrote contract for {} symbol(s) to {}; signatures for {}/{} exported functions; layouts {}/{} aggregates resolved; noexcept recorded for {}/{}{}",
                         contract.symbols.len(),
-                        output.display(),
+                        kawim::sanitize_terminal(&output.display().to_string()),
                         coverage.signatures,
                         coverage.functions,
                         layouts.resolved,
@@ -305,20 +315,9 @@ fn run() -> Result<u8> {
                 public_types,
                 suppressed_types,
             };
-            if let Ok(metadata) = std::fs::metadata(&against) {
-                if metadata.len() > kawim::MAX_CONTRACT_BYTES as u64 {
-                    anyhow::bail!(
-                        "contract '{}' is too large: {} bytes (limit {})",
-                        against.display(),
-                        metadata.len(),
-                        kawim::MAX_CONTRACT_BYTES
-                    );
-                }
-            }
-            let yaml = std::fs::read_to_string(&against)
-                .with_context(|| format!("cannot read contract '{}'", against.display()))?;
-            let contract = kawim::parse_contract(&yaml)
-                .with_context(|| format!("invalid contract '{}'", against.display()))?;
+            // Bounded read on the opened handle; special files and
+            // oversized contracts are rejected, never read unbounded.
+            let contract = kawim::load_contract(&against)?;
             let report =
                 kawim::verify_with_all_options(&path, &contract, &options, &verify_options)?;
             let text = match format {
@@ -338,7 +337,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            write_stderr(&format!("error: {err:#}"));
+            write_stderr(&format!(
+                "error: {}",
+                kawim::sanitize_terminal(&format!("{err:#}"))
+            ));
             ExitCode::FAILURE
         }
     }

@@ -46,6 +46,8 @@ jobs:
             archive_ext: tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -109,6 +111,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -142,9 +146,9 @@ jobs:
             {
               echo
               echo "Note: only ${count} of 4 platform archives are attached."
-              echo "The missing build could not acquire a GitHub-hosted runner"
-              echo "despite repeated attempts. The crate is available on"
-              echo "crates.io (\`cargo install kawim\`)."
+              echo "The remaining platform build(s) are missing or failed;"
+              echo "see the workflow run for the reason. The crate is"
+              echo "available on crates.io (\`cargo install kawim\`)."
             } >> release-notes.md
           fi
           cat release-notes.md

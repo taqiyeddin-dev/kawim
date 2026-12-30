@@ -21,6 +21,7 @@ use gimli::{
     AttributeValue, DebugInfoOffset, Dwarf, EndianSlice, RunTimeEndian, SectionId, Unit, UnitOffset,
 };
 
+use crate::read_file_capped;
 use crate::signature::{
     collapse_whitespace, normalize_base_type, Aggregate, AggregateBase, AggregateMember, Parameter,
     Quals, Reachability, Signature, SignatureMap, TypeExpr,
@@ -237,9 +238,14 @@ fn load_external(path: &Path) -> Result<(Vec<SliceSource>, &'static str, Vec<Ext
             .filter(|p| p.is_file())
             .collect();
         entries.sort();
+        // Bounded reads with a total budget across the bundle:
+        // special files are rejected and the sum of entry sizes
+        // cannot exceed the debug-info cap (M1).
+        let mut remaining = MAX_DEBUG_BYTES;
         for entry in entries {
-            let bytes = std::fs::read(&entry)
+            let bytes = read_file_capped(&entry, remaining, "debug info file")
                 .with_context(|| format!("cannot read '{}'", entry.display()))?;
+            remaining = remaining.saturating_sub(bytes.len() as u64);
             files.push((
                 entry
                     .file_name()
@@ -258,7 +264,7 @@ fn load_external(path: &Path) -> Result<(Vec<SliceSource>, &'static str, Vec<Ext
         }
         return Ok((slices, "dsym", files));
     }
-    let bytes = std::fs::read(path)
+    let bytes = read_file_capped(path, MAX_DEBUG_BYTES, "debug info")
         .with_context(|| format!("cannot read debug info '{}'", path.display()))?;
     let slices = slices_from_bytes(&bytes)
         .with_context(|| format!("cannot parse debug info '{}'", path.display()))?;
@@ -311,6 +317,10 @@ fn elf_slice(bytes: &[u8]) -> Result<SliceSource> {
     let mut sections = Vec::new();
     let mut warnings = Vec::new();
     let mut total: u64 = 0;
+    // Total decompressed bytes across all sections share one
+    // budget; per-section caps alone let many compressed sections
+    // expand far past the debug-info limit (M4).
+    let mut decompressed_total: u64 = 0;
     for sh in &elf.section_headers {
         let Some(name) = elf.shdr_strtab.get_at(sh.sh_name) else {
             continue;
@@ -351,8 +361,17 @@ fn elf_slice(bytes: &[u8]) -> Result<SliceSource> {
         // SHF_COMPRESSED = 0x800; .zdebug_* is the legacy GNU form.
         let compressed = sh.sh_flags & 0x800 != 0 || name.starts_with(".zdebug_");
         let data = if compressed {
-            match decompress_section(name, raw, elf.is_64, elf.little_endian) {
-                Ok(data) => data,
+            match decompress_section(
+                name,
+                raw,
+                elf.is_64,
+                elf.little_endian,
+                MAX_DEBUG_BYTES.saturating_sub(decompressed_total),
+            ) {
+                Ok(data) => {
+                    decompressed_total = decompressed_total.saturating_add(data.len() as u64);
+                    data
+                }
                 Err(e) => {
                     // Unsupported compression (e.g. zstd, ELFCOMPRESS
                     // type 2) degrades with a warning instead of
@@ -606,7 +625,13 @@ fn verify_debug_identity(
 
 /// Decompress an ELF compressed debug section (zlib). Handles both
 /// the modern `SHF_COMPRESSED` header and legacy `.zdebug_*`.
-fn decompress_section(name: &str, raw: &[u8], is_64: bool, little_endian: bool) -> Result<Vec<u8>> {
+fn decompress_section(
+    name: &str,
+    raw: &[u8],
+    is_64: bool,
+    little_endian: bool,
+    budget: u64,
+) -> Result<Vec<u8>> {
     let (expected, payload): (u64, &[u8]) = if let Some(rest) = raw.strip_prefix(b"ZLIB") {
         // Legacy GNU: "ZLIB" + 8-byte big-endian uncompressed size.
         if rest.len() < 8 {
@@ -657,13 +682,16 @@ fn decompress_section(name: &str, raw: &[u8], is_64: bool, little_endian: bool) 
             (read_u32(&raw[4..8]) as u64, &raw[12..])
         }
     };
-    if expected > MAX_DEBUG_BYTES {
+    if expected > budget {
         return Err(anyhow!(
-            "compressed section '{name}' claims an implausible size"
+            "compressed section '{name}' claims {expected} decompressed bytes, exceeding the remaining debug-info budget of {budget} bytes"
         ));
     }
     let mut decoder = flate2::read::ZlibDecoder::new(payload);
-    let mut out = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
+    // Never pre-allocate the claimed size: a hostile header must
+    // not force a multi-gigabyte allocation for a tiny payload.
+    // The bounded take below caps actual output at expected + 1.
+    let mut out = Vec::new();
     decoder
         .by_ref()
         .take(expected.saturating_add(1))
@@ -3025,4 +3053,47 @@ fn public_header_signal(path: &str, comp_dir: Option<&str>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod decompress_tests {
+    use super::decompress_section;
+    use std::io::Write;
+
+    fn zlib_section(uncompressed: &[u8], claimed: u64) -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(uncompressed).unwrap();
+        let payload = encoder.finish().unwrap();
+        // Legacy .zdebug_* form: "ZLIB" + big-endian claimed size.
+        let mut raw = b"ZLIB".to_vec();
+        raw.extend_from_slice(&claimed.to_be_bytes());
+        raw.extend_from_slice(&payload);
+        raw
+    }
+
+    #[test]
+    fn decompress_respects_total_budget() {
+        let data = vec![0u8; 4096];
+        let raw = zlib_section(&data, data.len() as u64);
+        // Within budget: succeeds.
+        assert_eq!(
+            decompress_section(".zdebug_info", &raw, true, true, 8192)
+                .unwrap()
+                .len(),
+            4096
+        );
+        // Budget already spent by earlier sections: rejected before
+        // decompressing, even though the section alone is small.
+        let err = decompress_section(".zdebug_info", &raw, true, true, 1024).unwrap_err();
+        assert!(format!("{err:#}").contains("budget"), "{err:#}");
+    }
+
+    #[test]
+    fn decompress_huge_claim_tiny_payload_errors_cleanly() {
+        // Header claims 1 GiB, payload decompresses to 4 bytes:
+        // clean size-mismatch error, no claimed-size allocation.
+        let raw = zlib_section(b"tiny", 1 << 30);
+        let err = decompress_section(".zdebug_info", &raw, true, true, 2 << 30).unwrap_err();
+        assert!(format!("{err:#}").contains("expected"), "{err:#}");
+    }
 }
