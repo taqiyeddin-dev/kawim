@@ -158,3 +158,45 @@ fn actions_pinned_by_sha_and_no_duplicate_ci() {
         "ci.yml must run cargo audit (audit item 21)"
     );
 }
+
+#[test]
+fn dispatch_requires_tag_ref_and_no_persisted_credentials() {
+    // m2: manual publish dispatch must run from a tag ref, so an
+    // arbitrary branch cannot be published by naming a version.
+    let publish = workflow("publish-crates.yml");
+    assert!(
+        publish.contains("startsWith(github.ref, 'refs/tags/v')"),
+        "publish-crates dispatch must require a version tag ref"
+    );
+    // m3: checkout must not persist credentials in publish/release.
+    for name in ["publish-crates.yml", "release.yml"] {
+        let yaml = workflow(name);
+        let checkouts = yaml.matches("actions/checkout@").count();
+        let hardened = yaml.matches("persist-credentials: false").count();
+        assert_eq!(
+            checkouts, hardened,
+            "{name}: every checkout needs persist-credentials: false"
+        );
+    }
+}
+
+#[test]
+fn cargo_audit_version_pinned_and_release_note_neutral() {
+    // m4: cargo-audit install must pin an exact version.
+    let ci = workflow("ci.yml");
+    assert!(
+        ci.contains("cargo install cargo-audit --locked --version"),
+        "ci.yml must pin the cargo-audit version"
+    );
+    // m6: the missing-archive note must not claim a runner cause
+    // when the build may have failed for another reason.
+    let release = workflow("release.yml");
+    assert!(
+        !release.contains("could not acquire a GitHub-hosted runner"),
+        "release note must not assert an unverified runner cause"
+    );
+    assert!(
+        release.contains("missing or failed"),
+        "release note should state the neutral fact"
+    );
+}
