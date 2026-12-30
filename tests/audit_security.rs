@@ -1,6 +1,7 @@
 //! Regression tests for the 2026-12-30 security audit fixes.
 //! Each test failed (or hung / timed out) before its fix.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
