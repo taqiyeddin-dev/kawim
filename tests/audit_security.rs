@@ -5,9 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use kawim::write_contract_atomic;
 use kawim::{
-    compare_contracts, parse_contract, render_verify_markdown, render_verify_text,
-    write_contract_atomic, Aggregate, Contract, ContractSource, ContractSymbol,
+    compare_contracts, parse_contract, render_verify_markdown, render_verify_text, Aggregate,
+    Contract, ContractSource, ContractSymbol,
 };
 
 fn contract(symbols: Vec<ContractSymbol>, aggregates: Vec<Aggregate>) -> Contract {
