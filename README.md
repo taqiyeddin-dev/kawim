@@ -69,15 +69,15 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.6.1
+## Status: v0.6.2
 
-v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Two known gaps remain open in v0.6.1: removing
+platform archives. Two known gaps remain open in v0.6.2: removing
 `noexcept` is not detected (coverage `noexcept recorded for
 0/N`), and immediate constants are x86/x86-64 only — ARM64
 constants are designed, not implemented.
