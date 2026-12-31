@@ -3679,6 +3679,7 @@ mod discovery_tests {
 
     #[test]
     fn mirrored_path_strips_root_and_prefix() {
+        #[cfg(unix)]
         let mirrored = mirrored_path(
             Path::new("/root"),
             Path::new("/usr/lib64"),

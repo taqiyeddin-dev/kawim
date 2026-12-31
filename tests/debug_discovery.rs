@@ -6,6 +6,8 @@
 //! fail-first; items pinning existing behaviour are labelled
 //! regression.
 
+#![cfg(target_os = "linux")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
