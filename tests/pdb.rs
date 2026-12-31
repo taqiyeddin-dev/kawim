@@ -494,9 +494,12 @@ fn no_pdb_verify_suspicious_default_breaking_strict_and_coverage_gate() {
     let with_pdb = extract(&fixture("pe_c_o2.dll"), None).unwrap();
     let without_pdb = extract(&dir.join("pe_c_o2.dll"), None).unwrap();
 
-    // Default: unverifiable signatures are suspicious, exit-0 class.
+    // Default: total signature loss is UNVERIFIED, exit-2 class;
+    // the findings themselves stay suspicious, not proven breaking.
     let report = compare_contracts(&with_pdb, &without_pdb);
-    assert!(!report.has_breaking(), "{report:?}");
+    assert!(report.has_breaking(), "{report:?}");
+    assert!(!report.unverified.is_empty(), "{report:?}");
+    assert_eq!(report.summary.breaking, 0, "{report:?}");
     // 10 signatures + 1 layout (struct Point) unverifiable.
     assert_eq!(report.summary.suspicious, 11, "{report:?}");
 
@@ -740,7 +743,11 @@ fn inspect_signatures_pe_and_default_schema_unchanged() {
         .arg(&contract_path)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "default suspicious exits 0");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "default total signature loss is UNVERIFIED, exits 2"
+    );
     let out = Command::new(kawim)
         .arg("verify")
         .arg(dir.join("pe_c_o2.dll"))
