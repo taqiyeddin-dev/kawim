@@ -76,16 +76,36 @@ pub struct DwarfOutcome {
     pub signatures: SignatureMap,
     /// Layouts of aggregates reachable from matched signatures.
     pub aggregates: Vec<Aggregate>,
-    /// "embedded", "external-file", or "dsym".
+    /// "dwarf" when DWARF was read, "none" when it was not.
+    pub kind: String,
+    /// "embedded", "external-file", "dsym", "debuglink",
+    /// "build-id", or "none".
     pub origin: String,
     /// Extraction warnings: caps/truncations that bound on this
-    /// input. First-class output, never silent.
+    /// input. First-class output, never silent. Recorded in the
+    /// contract.
     pub warnings: Vec<String>,
+    /// Notes for stderr only, never recorded in the contract
+    /// (rejected discovery candidates on success, unused
+    /// `--debug-dir` roots): recording them would make contract
+    /// bytes depend on stale files near the binary.
+    pub transient_notes: Vec<String>,
+}
+
+/// Separate-debug-file discovery settings (see
+/// docs/design-debuglink-discovery.md).
+pub struct DiscoveryOptions<'a> {
+    /// Additional search roots (`--debug-dir`, repeatable).
+    pub debug_dirs: &'a [PathBuf],
+    /// Master switch (`--no-debug-discovery` clears it).
+    pub enabled: bool,
 }
 
 struct SliceSource {
     sections: Vec<(String, Vec<u8>)>,
     little_endian: bool,
+    /// ELF class (true = 64-bit); None for Mach-O slices.
+    is_64: Option<bool>,
     arch: Option<String>,
     /// Build identity of this slice: ("build-id", hex) for ELF,
     /// ("UUID", hex) for Mach-O, when the file carries one.
@@ -105,11 +125,15 @@ impl SliceSource {
 
 /// Collect DWARF signatures for `exports`.
 ///
-/// Source priority: explicit `--debug-info`, embedded DWARF, then a
-/// sibling `<file>.dSYM` bundle. Returns `None` when no debug info
-/// exists (stripped binary) — signatures are enrichment, never a
-/// requirement. PE binaries have no DWARF path (PDB is v0.4, see
-/// `pdb.rs`); passing `--debug-info` for one is a clean error.
+/// Source priority: explicit `--debug-info`, embedded DWARF,
+/// discovered separate debug file (ELF `.gnu_debuglink` / build-id,
+/// standard locations), then a sibling `<file>.dSYM` bundle.
+/// Returns `None` when no debug info exists and none was declared
+/// (plain stripped binary) — signatures are enrichment, never a
+/// requirement. Declared-but-unread debug info returns an outcome
+/// with kind/origin `none` and the unresolved warning, so the
+/// verdict can stay honest. PE binaries have no DWARF path (PDB,
+/// see `pdb.rs`); passing `--debug-info` for one is a clean error.
 pub fn collect_signatures(
     binary_bytes: &[u8],
     format: &str,
@@ -117,11 +141,17 @@ pub fn collect_signatures(
     binary_path: Option<&Path>,
     debug_info: Option<&Path>,
     forced_types: &[String],
+    discovery: &DiscoveryOptions<'_>,
 ) -> Result<Option<DwarfOutcome>> {
     if format == "PE" {
         if debug_info.is_some() {
             return Err(anyhow!(
                 "--debug-info does not apply to PE binaries; use --pdb for PDB signature extraction"
+            ));
+        }
+        if !discovery.debug_dirs.is_empty() {
+            return Err(anyhow!(
+                "--debug-dir does not apply to PE binaries; use --pdb for PDB signature extraction"
             ));
         }
         return Ok(None);
@@ -138,15 +168,37 @@ pub fn collect_signatures(
     }
 
     let embedded = embedded_slices(binary_bytes, format)?;
-    if embedded.iter().any(|s| s.has_debug_info())
-        || embedded.iter().any(|s| !s.warnings.is_empty())
-    {
-        return Ok(Some(parse_slices(
-            embedded,
+    if embedded.iter().any(|s| s.has_debug_info()) {
+        let mut outcome = parse_slices(embedded, exports, "embedded", forced_types)?;
+        if !discovery.debug_dirs.is_empty() {
+            outcome
+                .transient_notes
+                .push("--debug-dir roots were not searched: embedded DWARF is present".to_string());
+        }
+        return Ok(Some(outcome));
+    }
+    // No embedded DWARF. Embedded slices may still carry unresolved
+    // warnings (debuglink marker, split DWARF, unsupported
+    // compression); they are carried into the search below.
+    let embedded_warnings: Vec<String> = embedded
+        .iter()
+        .flat_map(|s| s.warnings.iter().cloned())
+        .collect();
+
+    if format == "ELF" {
+        if let Some(outcome) = discover_debug_file(
+            binary_bytes,
+            &embedded,
+            &embedded_warnings,
             exports,
-            "embedded",
+            binary_path,
             forced_types,
-        )?));
+            discovery,
+        ) {
+            return Ok(Some(outcome));
+        }
+        // Discovery declined (no reference at all): fall through to
+        // the warnings-only outcome below.
     }
 
     if let Some(path) = binary_path {
@@ -161,8 +213,29 @@ pub fn collect_signatures(
             return Ok(Some(outcome));
         }
     }
-    Ok(None)
+
+    let warnings: Vec<String> = embedded_warnings
+        .into_iter()
+        .filter(|w| w != DEBUGLINK_MARKER)
+        .collect();
+    if warnings.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(DwarfOutcome {
+        signatures: BTreeMap::new(),
+        aggregates: Vec::new(),
+        kind: "none".to_string(),
+        origin: "none".to_string(),
+        warnings,
+        transient_notes: Vec::new(),
+    }))
 }
+
+/// Internal marker in slice warnings for a `.gnu_debuglink` section
+/// whose separate file has not been read. Converted to a real
+/// warning (or dropped) by `collect_signatures` once discovery has
+/// run; never recorded in a contract as-is.
+const DEBUGLINK_MARKER: &str = "__debuglink__";
 
 fn parse_slices(
     slices: Vec<SliceSource>,
@@ -197,11 +270,14 @@ fn parse_slices(
             merge_aggregate(&mut aggregates, aggregate);
         }
     }
+    let has_debug = slices.iter().any(|s| s.has_debug_info());
     Ok(DwarfOutcome {
         signatures,
         aggregates: aggregates.into_values().collect(),
-        origin: origin.to_string(),
+        kind: if has_debug { "dwarf" } else { "none" }.to_string(),
+        origin: if has_debug { origin } else { "none" }.to_string(),
         warnings: warnings.into_iter().collect(),
+        transient_notes: Vec::new(),
     })
 }
 
@@ -326,9 +402,10 @@ fn elf_slice(bytes: &[u8]) -> Result<SliceSource> {
             continue;
         };
         if name == ".gnu_debuglink" && sh.sh_size > 0 {
-            // Recorded below once we know whether embedded DWARF
-            // exists; following debuglink files is not implemented.
-            warnings.push("__debuglink__".to_string());
+            // Marker only: collect_signatures decides the real
+            // warning once discovery has run (and drops it when
+            // embedded DWARF exists or discovery succeeds).
+            warnings.push(DEBUGLINK_MARKER.to_string());
             continue;
         }
         let is_debug = name.starts_with(".debug_") || name.starts_with(".zdebug_");
@@ -402,26 +479,16 @@ fn elf_slice(bytes: &[u8]) -> Result<SliceSource> {
     let has_debug = sections
         .iter()
         .any(|(name, data)| name == ".debug_info" && !data.is_empty());
+    // The debuglink marker only matters when this slice itself has
+    // no DWARF to read.
     let warnings = warnings
         .into_iter()
-        .filter_map(|w| {
-            if w == "__debuglink__" {
-                if has_debug {
-                    None
-                } else {
-                    Some(
-                        ".gnu_debuglink present but the separate debug file was not followed (not implemented); pass it explicitly with --debug-info"
-                            .to_string(),
-                    )
-                }
-            } else {
-                Some(w)
-            }
-        })
+        .filter(|w| !(w == DEBUGLINK_MARKER && has_debug))
         .collect();
     Ok(SliceSource {
         sections,
         little_endian: elf.little_endian,
+        is_64: Some(elf.is_64),
         arch: elf_arch_name(elf.header.e_machine),
         identity: elf_build_id(&elf, bytes).map(|id| ("build-id", id)),
         warnings,
@@ -488,8 +555,15 @@ fn elf_build_id(elf: &goblin::elf::Elf<'_>, bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// `.gnu_debuglink` (filename, CRC32) from an ELF binary.
-fn elf_debuglink(bytes: &[u8]) -> Option<(String, u32)> {
+/// Raw `.gnu_debuglink` contents: filename bytes as stored (not
+/// yet sanitised or decoded) and the expected CRC32 of the
+/// separate debug file. First section wins when duplicated.
+struct Debuglink {
+    name_bytes: Vec<u8>,
+    crc: u32,
+}
+
+fn elf_debuglink_raw(bytes: &[u8]) -> Option<Debuglink> {
     let elf = goblin::elf::Elf::parse(bytes).ok()?;
     for sh in &elf.section_headers {
         if elf.shdr_strtab.get_at(sh.sh_name) != Some(".gnu_debuglink") {
@@ -499,7 +573,6 @@ fn elf_debuglink(bytes: &[u8]) -> Option<(String, u32)> {
         let size = usize::try_from(sh.sh_size).ok()?;
         let data = bytes.get(start..start.checked_add(size)?)?;
         let nul = data.iter().position(|b| *b == 0)?;
-        let name = String::from_utf8_lossy(&data[..nul]).into_owned();
         let crc_offset = (nul + 1).div_ceil(4) * 4;
         let arr: [u8; 4] = data.get(crc_offset..crc_offset + 4)?.try_into().ok()?;
         let crc = if elf.little_endian {
@@ -507,9 +580,49 @@ fn elf_debuglink(bytes: &[u8]) -> Option<(String, u32)> {
         } else {
             u32::from_be_bytes(arr)
         };
-        return Some((name, crc));
+        return Some(Debuglink {
+            name_bytes: data[..nul].to_vec(),
+            crc,
+        });
     }
     None
+}
+
+/// `.gnu_debuglink` (filename, CRC32) from an ELF binary, for
+/// naming the expected file in explicit-path error messages.
+fn elf_debuglink(bytes: &[u8]) -> Option<(String, u32)> {
+    elf_debuglink_raw(bytes).map(|d| (String::from_utf8_lossy(&d.name_bytes).into_owned(), d.crc))
+}
+
+/// A debuglink filename is usable for discovery only as a single
+/// plain path component. Checks run on the raw section bytes
+/// before decoding: empty, overlong, separators, NUL/control
+/// bytes, `.`/`..`, and non-UTF-8 names are all rejected — kawim
+/// never reads a path chosen by the binary under inspection.
+fn sanitize_debuglink_name(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > 255 {
+        return None;
+    }
+    if raw
+        .iter()
+        .any(|&b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let name = std::str::from_utf8(raw).ok()?;
+    if name == "." || name == ".." {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Whether a sanitised debuglink name may be echoed into a warning
+/// that is stored in the contract and JSON verbatim.
+fn echoable_debuglink_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -544,6 +657,15 @@ fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
+/// Identity verdict for external debug info, shared by the
+/// explicit `--debug-info` path (rejection is a hard error) and
+/// discovery (rejection skips the candidate).
+enum IdentityVerdict {
+    Verified,
+    Unverifiable,
+    Rejected(String),
+}
+
 /// Verify external debug info belongs to this binary, mirroring
 /// the PDB GUID+age strictness: identity mismatch (build-id,
 /// Mach-O UUID, debuglink CRC, architecture) is a hard error
@@ -555,6 +677,22 @@ fn verify_debug_identity(
     debug_slices: &[SliceSource],
     debug_files: &[ExternalFile],
 ) -> Result<Vec<String>> {
+    match identity_verdict(binary_bytes, format, debug_slices, debug_files)? {
+        IdentityVerdict::Verified => Ok(Vec::new()),
+        IdentityVerdict::Unverifiable => Ok(vec![
+            "debug info identity could not be verified (no matching build-id, UUID, or .gnu_debuglink CRC); signatures may belong to a different build"
+                .to_string(),
+        ]),
+        IdentityVerdict::Rejected(reason) => Err(anyhow!(reason)),
+    }
+}
+
+fn identity_verdict(
+    binary_bytes: &[u8],
+    format: &str,
+    debug_slices: &[SliceSource],
+    debug_files: &[ExternalFile],
+) -> Result<IdentityVerdict> {
     let binary_slices = embedded_slices(binary_bytes, format)?;
     let binary_archs: Vec<&str> = binary_slices
         .iter()
@@ -569,11 +707,11 @@ fn verify_debug_identity(
         && !debug_archs.is_empty()
         && !debug_archs.iter().any(|a| binary_archs.contains(a))
     {
-        return Err(anyhow!(
+        return Ok(IdentityVerdict::Rejected(format!(
             "debug info architecture mismatch: binary is {} but debug info is {}",
             binary_archs.join(", "),
             debug_archs.join(", ")
-        ));
+        )));
     }
     let mut verified = false;
     let mut unverified = false;
@@ -585,14 +723,16 @@ fn verify_debug_identity(
             continue;
         };
         match (&binary.identity, &debug.identity) {
-            (Some((kind, expected)), Some((_, actual))) => {
+            (Some((kind, expected)), Some((debug_kind, actual))) if kind == debug_kind => {
                 if expected != actual {
-                    return Err(anyhow!(
+                    return Ok(IdentityVerdict::Rejected(format!(
                         "debug info identity mismatch: binary {kind} {expected} does not match debug info {kind} {actual}; refusing to attach signatures from a different build"
-                    ));
+                    )));
                 }
                 verified = true;
             }
+            // Identity kinds are never compared across kinds (a
+            // build-id hex string is not a Mach-O UUID).
             _ => unverified = true,
         }
     }
@@ -606,21 +746,389 @@ fn verify_debug_identity(
                     .iter()
                     .map(|(file, crc)| format!("{file} CRC {crc:08x}"))
                     .collect();
-                return Err(anyhow!(
+                return Ok(IdentityVerdict::Rejected(format!(
                     "debug info identity mismatch: .gnu_debuglink expects '{name}' with CRC {expected_crc:08x} but supplied debug file is {}; refusing to attach signatures from a different build",
                     actual.join(", ")
-                ));
+                )));
             }
         }
     }
     if verified && !unverified {
-        Ok(Vec::new())
+        Ok(IdentityVerdict::Verified)
     } else {
-        Ok(vec![
-            "debug info identity could not be verified (no matching build-id, UUID, or .gnu_debuglink CRC); signatures may belong to a different build"
-                .to_string(),
-        ])
+        Ok(IdentityVerdict::Unverifiable)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Separate debug file discovery (.gnu_debuglink / build-id)
+// ---------------------------------------------------------------------------
+
+/// One candidate location for a separate debug file.
+struct Candidate {
+    path: PathBuf,
+    /// Origin label recorded when this candidate is accepted:
+    /// "build-id" for the `.build-id` layout, "debuglink" else.
+    origin: &'static str,
+    /// Location shape for rejection notes; never an absolute path.
+    shape: &'static str,
+}
+
+/// Mirrored debug path: `root` + the binary's canonical directory
+/// components + debuglink name. Built component by component after
+/// stripping root/prefix — `root.join(dc)` would discard the root
+/// when `dc` is absolute, and Windows canonical paths carry a
+/// verbatim prefix that must not leak into the result.
+fn mirrored_path(root: &Path, canonical_dir: &Path, name: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for component in canonical_dir.components() {
+        if let std::path::Component::Normal(part) = component {
+            path.push(part);
+        }
+    }
+    path.push(name);
+    path
+}
+
+/// Candidate locations in gdb's order for a single global debug
+/// directory, extended with user roots ahead of the system root:
+/// `.build-id` layout (user roots, then system), beside the binary,
+/// `.debug` subdirectory, mirrored layout (user roots, then
+/// system). Deduplicated by path, first verified match wins.
+fn candidate_paths(
+    binary_path: &Path,
+    debuglink_name: Option<&str>,
+    build_id: Option<&str>,
+    roots: &[PathBuf],
+    system_root: Option<&Path>,
+) -> Vec<Candidate> {
+    let dir = binary_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let canonical_dir = std::fs::canonicalize(binary_path)
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            if dir.is_absolute() {
+                dir.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&dir))
+                    .unwrap_or_else(|_| dir.clone())
+            }
+        });
+    let build_id_parts = build_id
+        .filter(|id| id.len() >= 4)
+        .map(|id| (&id[..2], &id[2..]));
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut push = |path: PathBuf, origin: &'static str, shape: &'static str| {
+        if !candidates.iter().any(|c| c.path == path) {
+            candidates.push(Candidate {
+                path,
+                origin,
+                shape,
+            });
+        }
+    };
+    if let Some((xx, rest)) = build_id_parts {
+        for root in roots {
+            push(
+                root.join(".build-id")
+                    .join(xx)
+                    .join(format!("{rest}.debug")),
+                "build-id",
+                "in --debug-dir .build-id layout",
+            );
+        }
+        if let Some(root) = system_root {
+            push(
+                root.join(".build-id")
+                    .join(xx)
+                    .join(format!("{rest}.debug")),
+                "build-id",
+                "in system .build-id layout",
+            );
+        }
+    }
+    if let Some(name) = debuglink_name {
+        push(dir.join(name), "debuglink", "beside the binary");
+        push(
+            dir.join(".debug").join(name),
+            "debuglink",
+            "in .debug subdirectory beside the binary",
+        );
+        push(canonical_dir.join(name), "debuglink", "beside the binary");
+        push(
+            canonical_dir.join(".debug").join(name),
+            "debuglink",
+            "in .debug subdirectory beside the binary",
+        );
+        for root in roots {
+            push(
+                mirrored_path(root, &canonical_dir, name),
+                "debuglink",
+                "in --debug-dir mirrored layout",
+            );
+        }
+        if let Some(root) = system_root {
+            push(
+                mirrored_path(root, &canonical_dir, name),
+                "debuglink",
+                "in system mirrored layout",
+            );
+        }
+    }
+    candidates
+}
+
+/// Acceptance rules for a discovered candidate, stricter than the
+/// explicit path: ELF class and endianness equal, architecture
+/// known on both sides and equal, identity kinds matching, at
+/// least one identity check (build-id, debuglink CRC) passing and
+/// no performed check failing. Identity proves consistency, not
+/// authenticity.
+fn discovered_identity_ok(
+    binary: &SliceSource,
+    candidate: &SliceSource,
+    candidate_crc: u32,
+    debuglink_crc: Option<u32>,
+) -> Result<(), String> {
+    if binary.is_64 != candidate.is_64 {
+        return Err("ELF class mismatch".to_string());
+    }
+    if binary.little_endian != candidate.little_endian {
+        return Err("endianness mismatch".to_string());
+    }
+    match (&binary.arch, &candidate.arch) {
+        (Some(a), Some(b)) if a == b => {}
+        (Some(a), Some(b)) => {
+            return Err(format!(
+                "architecture mismatch: binary is {a}, debug file is {b}"
+            ));
+        }
+        _ => return Err("architecture could not be verified".to_string()),
+    }
+    let mut passed = false;
+    if let (Some((kind, expected)), Some((candidate_kind, actual))) =
+        (&binary.identity, &candidate.identity)
+    {
+        if kind != candidate_kind {
+            return Err("identity kind mismatch".to_string());
+        }
+        if expected != actual {
+            return Err(format!("{kind} mismatch"));
+        }
+        passed = true;
+    }
+    if let Some(expected_crc) = debuglink_crc {
+        if candidate_crc != expected_crc {
+            return Err("CRC mismatch".to_string());
+        }
+        passed = true;
+    }
+    if !passed {
+        return Err("identity could not be verified".to_string());
+    }
+    Ok(())
+}
+
+fn none_outcome(warnings: Vec<String>, transient_notes: Vec<String>) -> DwarfOutcome {
+    DwarfOutcome {
+        signatures: BTreeMap::new(),
+        aggregates: Vec::new(),
+        kind: "none".to_string(),
+        origin: "none".to_string(),
+        warnings,
+        transient_notes,
+    }
+}
+
+/// Search standard locations for the binary's separate debug file.
+/// Returns `None` when there is nothing to search for (no debuglink
+/// and no build-id), letting the caller fall through. Every
+/// candidate failure skips and continues; discovery never
+/// hard-errors on a candidate.
+#[allow(clippy::too_many_arguments)]
+fn discover_debug_file(
+    binary_bytes: &[u8],
+    embedded: &[SliceSource],
+    embedded_warnings: &[String],
+    exports: &[ExportRef],
+    binary_path: Option<&Path>,
+    forced_types: &[String],
+    discovery: &DiscoveryOptions<'_>,
+) -> Option<DwarfOutcome> {
+    let debuglink = elf_debuglink_raw(binary_bytes);
+    let binary_slice = embedded.first()?;
+    let build_id = match &binary_slice.identity {
+        Some((kind, id)) if *kind == "build-id" => Some(id.clone()),
+        _ => None,
+    };
+    if debuglink.is_none() && build_id.is_none() {
+        return None;
+    }
+    let other_warnings: Vec<String> = embedded_warnings
+        .iter()
+        .filter(|w| *w != DEBUGLINK_MARKER)
+        .cloned()
+        .collect();
+    let declared = debuglink.is_some();
+    if !discovery.enabled {
+        if !declared {
+            return None;
+        }
+        let mut warnings = other_warnings;
+        warnings.push(
+            ".gnu_debuglink present but the separate debug file was not followed because debug discovery is disabled (--no-debug-discovery); pass it explicitly with --debug-info"
+                .to_string(),
+        );
+        return Some(none_outcome(warnings, Vec::new()));
+    }
+    let Some(binary_path) = binary_path else {
+        // Path-less extraction performs no discovery.
+        if !declared {
+            return None;
+        }
+        let mut warnings = other_warnings;
+        warnings.push(
+            ".gnu_debuglink present but the separate debug file was not followed (no binary path for discovery); pass it explicitly with --debug-info"
+                .to_string(),
+        );
+        return Some(none_outcome(warnings, Vec::new()));
+    };
+    let name = debuglink
+        .as_ref()
+        .and_then(|d| sanitize_debuglink_name(&d.name_bytes));
+    #[cfg(unix)]
+    let system_root = Some(Path::new("/usr/lib/debug"));
+    #[cfg(not(unix))]
+    let system_root: Option<&Path> = None;
+    let candidates = candidate_paths(
+        binary_path,
+        name.as_deref(),
+        build_id.as_deref(),
+        discovery.debug_dirs,
+        system_root,
+    );
+    let mut rejections: Vec<String> = Vec::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut budget = MAX_DEBUG_BYTES;
+    for candidate in candidates {
+        let basename = candidate
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let reject = |rejections: &mut Vec<String>, reason: &str| {
+            rejections.push(format!(
+                "rejected '{basename}' {}: {reason}",
+                candidate.shape
+            ));
+        };
+        let metadata = match std::fs::metadata(&candidate.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                reject(&mut rejections, "unreadable");
+                continue;
+            }
+        };
+        if let Ok(canonical) = std::fs::canonicalize(&candidate.path) {
+            if !seen_files.insert(canonical) {
+                continue;
+            }
+        }
+        if !metadata.is_file() {
+            reject(&mut rejections, "not a regular file");
+            continue;
+        }
+        if basename.ends_with(".dwo") || basename.ends_with(".dwp") {
+            reject(&mut rejections, "split DWARF is not supported");
+            continue;
+        }
+        if metadata.len() > budget {
+            reject(&mut rejections, "too large");
+            continue;
+        }
+        let bytes = match read_file_capped(&candidate.path, budget, "debug info") {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                reject(&mut rejections, "unreadable");
+                continue;
+            }
+        };
+        budget = budget.saturating_sub(bytes.len() as u64);
+        // The candidate must be ELF; a Mach-O file with DWARF and a
+        // matching CRC is never attached to an ELF binary.
+        let is_elf = matches!(goblin::Object::parse(&bytes), Ok(goblin::Object::Elf(_)));
+        if !is_elf {
+            reject(&mut rejections, "not an ELF debug file");
+            continue;
+        }
+        let slice = match elf_slice(&bytes) {
+            Ok(slice) => slice,
+            Err(_) => {
+                reject(&mut rejections, "malformed ELF");
+                continue;
+            }
+        };
+        if !slice.has_debug_info() {
+            reject(&mut rejections, "no DWARF debug info (.debug_info)");
+            continue;
+        }
+        if let Err(reason) = discovered_identity_ok(
+            binary_slice,
+            &slice,
+            crc32(&bytes),
+            debuglink.as_ref().map(|d| d.crc),
+        ) {
+            reject(&mut rejections, &reason);
+            continue;
+        }
+        match parse_slices(vec![slice], exports, candidate.origin, forced_types) {
+            Ok(mut outcome) => {
+                // The declared surface was read after all: embedded
+                // unresolved warnings are dropped. Rejections are
+                // transient only, never recorded.
+                outcome.transient_notes = rejections;
+                return Some(outcome);
+            }
+            Err(_) => {
+                reject(&mut rejections, "DWARF could not be parsed");
+                continue;
+            }
+        }
+    }
+    if !declared {
+        // Build-id alone declares nothing: absence is silent.
+        // Rejections, if any, are transient diagnosis only.
+        if other_warnings.is_empty() && rejections.is_empty() {
+            return None;
+        }
+        return Some(none_outcome(other_warnings, rejections));
+    }
+    let mut warning = match (&debuglink, &name) {
+        (Some(_), Some(name)) if echoable_debuglink_name(name) => format!(
+            ".gnu_debuglink present but the separate debug file '{name}' was not found in standard debug locations; install the debug symbols package (dbgsym/debuginfo) or pass --debug-info/--debug-dir"
+        ),
+        (Some(_), Some(_)) => ".gnu_debuglink present but the separate debug file was not found in standard debug locations; install the debug symbols package (dbgsym/debuginfo) or pass --debug-info/--debug-dir".to_string(),
+        _ => ".gnu_debuglink present but its filename is not a plain file name, so the separate debug file was not followed; pass it explicitly with --debug-info".to_string(),
+    };
+    if !rejections.is_empty() {
+        let shown = rejections.len().min(3);
+        warning.push_str(&format!(
+            "; rejected candidates: {}",
+            rejections[..shown].join("; ")
+        ));
+        if rejections.len() > shown {
+            warning.push_str(&format!(", and {} more", rejections.len() - shown));
+        }
+    }
+    let mut warnings = other_warnings;
+    warnings.push(warning);
+    Some(none_outcome(warnings, Vec::new()))
 }
 
 /// Decompress an ELF compressed debug section (zlib). Handles both
@@ -762,6 +1270,7 @@ fn mach_slices(bytes: &[u8]) -> Result<Vec<SliceSource>> {
         Ok(SliceSource {
             sections,
             little_endian: macho.little_endian,
+            is_64: None,
             arch: mach_arch_name(macho.header.cputype),
             identity,
             warnings: Vec::new(),
@@ -3095,5 +3604,111 @@ mod decompress_tests {
         let raw = zlib_section(b"tiny", 1 << 30);
         let err = decompress_section(".zdebug_info", &raw, true, true, 2 << 30).unwrap_err();
         assert!(format!("{err:#}").contains("expected"), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_debuglink_name_rules() {
+        assert_eq!(
+            sanitize_debuglink_name(b"libz.so.1.debug").as_deref(),
+            Some("libz.so.1.debug")
+        );
+        for bad in [
+            &b""[..],
+            b"../evil.debug",
+            b"/tmp/evil.debug",
+            b"sub/dir.debug",
+            b"back\\slash.debug",
+            b"..",
+            b".",
+            b"with\x01control.debug",
+            b"\xff\xfe.debug",
+        ] {
+            assert_eq!(sanitize_debuglink_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(sanitize_debuglink_name(&vec![b'a'; 256]), None);
+        assert!(sanitize_debuglink_name(&vec![b'a'; 255]).is_some());
+    }
+
+    #[test]
+    fn echoable_name_charset() {
+        assert!(echoable_debuglink_name("libz.so.1.debug"));
+        assert!(echoable_debuglink_name("libstdc++.so.6.debug"));
+        assert!(!echoable_debuglink_name("with space.debug"));
+        assert!(!echoable_debuglink_name("quote'.debug"));
+        assert!(!echoable_debuglink_name(""));
+    }
+
+    #[test]
+    fn candidate_order_is_gdb_order() {
+        let roots = vec![PathBuf::from("/roots/one")];
+        let candidates = candidate_paths(
+            Path::new("/usr/lib/libtest.so"),
+            Some("libtest.so.debug"),
+            Some("abcdef1234"),
+            &roots,
+            Some(Path::new("/usr/lib/debug")),
+        );
+        let paths: Vec<String> = candidates
+            .iter()
+            .map(|c| c.path.display().to_string())
+            .collect();
+        // Canonicalisation of a nonexistent binary falls back to the
+        // given directory, so beside/mirrored shapes are exact.
+        #[cfg(unix)]
+        assert_eq!(
+            paths,
+            vec![
+                "/roots/one/.build-id/ab/cdef1234.debug",
+                "/usr/lib/debug/.build-id/ab/cdef1234.debug",
+                "/usr/lib/libtest.so.debug",
+                "/usr/lib/.debug/libtest.so.debug",
+                "/roots/one/usr/lib/libtest.so.debug",
+                "/usr/lib/debug/usr/lib/libtest.so.debug",
+            ]
+        );
+        #[cfg(not(unix))]
+        assert_eq!(paths.len(), 6);
+        assert_eq!(candidates[0].origin, "build-id");
+        assert_eq!(candidates[2].origin, "debuglink");
+    }
+
+    #[test]
+    fn mirrored_path_strips_root_and_prefix() {
+        let mirrored = mirrored_path(
+            Path::new("/root"),
+            Path::new("/usr/lib64"),
+            "libtest.so.debug",
+        );
+        #[cfg(unix)]
+        assert_eq!(mirrored, PathBuf::from("/root/usr/lib64/libtest.so.debug"));
+        #[cfg(windows)]
+        {
+            let mirrored = mirrored_path(
+                Path::new("D:\\debugroot"),
+                Path::new("\\\\?\\C:\\libs\\x64"),
+                "libtest.so.debug",
+            );
+            assert_eq!(
+                mirrored,
+                PathBuf::from("D:\\debugroot\\libs\\x64\\libtest.so.debug")
+            );
+        }
+    }
+
+    #[test]
+    fn short_build_id_forms_no_candidate() {
+        let candidates = candidate_paths(
+            Path::new("/usr/lib/libtest.so"),
+            None,
+            Some("ab"),
+            &[],
+            Some(Path::new("/usr/lib/debug")),
+        );
+        assert!(candidates.is_empty());
     }
 }

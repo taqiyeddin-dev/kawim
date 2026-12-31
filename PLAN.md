@@ -63,6 +63,11 @@ goblin; CI runs on Linux, Windows, and macOS.
   published as v0.6.0 (Phase 4f).
   Still open: split DWARF and constants for ARM64 (designed, not
   implemented); noexcept remains unaddressed (0/N coverage).
+  Separate debug file discovery (`.gnu_debuglink` / build-id in
+  standard locations, `--debug-dir`, `--no-debug-discovery`)
+  published as v0.8.0; design:
+  [docs/design-debuglink-discovery.md](docs/design-debuglink-discovery.md).
+  Split DWARF, zstd DWARF and debuginfod remain open.
   Design:
   [docs/design-dwarf-pdb-signatures.md](docs/design-dwarf-pdb-signatures.md).
 
@@ -179,7 +184,7 @@ goblin; CI runs on Linux, Windows, and macOS.
   typedef-retarget breaking, `--public-type` force-collect with
   unmatched-entry warnings, external DWARF identity verification,
   bounded cyclic-DWARF handling, loud constants caps, qualified
-  namespace aggregate names, split-DWARF/debuglink/zstd warnings,
+  namespace aggregate names, split-DWARF/debuglink/zstd warnings (debuglink discovery landed locally after v0.7.0),
   and contract-parse bounds.
 
 ### Phase 5 — Deeper analysis (optional, planned)

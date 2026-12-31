@@ -36,10 +36,22 @@ enum Command {
         #[arg(long)]
         signatures: bool,
         /// DWARF source: a .dSYM bundle or a separate ELF/Mach-O
-        /// file carrying DWARF. Default: embedded DWARF or a
-        /// sibling <file>.dSYM.
+        /// file carrying DWARF. Default: embedded DWARF, then a
+        /// discovered separate debug file (.gnu_debuglink /
+        /// build-id in standard locations), then a sibling
+        /// <file>.dSYM.
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
+        /// Additional root to search for separate debug files
+        /// (.build-id layout and mirrored paths), repeatable,
+        /// searched in the order given before /usr/lib/debug.
+        #[arg(long = "debug-dir", value_name = "DIR")]
+        debug_dirs: Vec<PathBuf>,
+        /// Do not search standard locations for a separate debug
+        /// file (.gnu_debuglink / build-id). For
+        /// machine-independent contracts in CI.
+        #[arg(long = "no-debug-discovery")]
+        no_debug_discovery: bool,
         /// PDB file for PE binaries, verified against the binary's
         /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
@@ -62,10 +74,22 @@ enum Command {
         #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
         /// DWARF source: a .dSYM bundle or a separate ELF/Mach-O
-        /// file carrying DWARF. Default: embedded DWARF or a
-        /// sibling <file>.dSYM.
+        /// file carrying DWARF. Default: embedded DWARF, then a
+        /// discovered separate debug file (.gnu_debuglink /
+        /// build-id in standard locations), then a sibling
+        /// <file>.dSYM.
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
+        /// Additional root to search for separate debug files
+        /// (.build-id layout and mirrored paths), repeatable,
+        /// searched in the order given before /usr/lib/debug.
+        #[arg(long = "debug-dir", value_name = "DIR")]
+        debug_dirs: Vec<PathBuf>,
+        /// Do not search standard locations for a separate debug
+        /// file (.gnu_debuglink / build-id). For
+        /// machine-independent contracts in CI.
+        #[arg(long = "no-debug-discovery")]
+        no_debug_discovery: bool,
         /// PDB file for PE binaries, verified against the binary's
         /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
@@ -95,9 +119,22 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
         /// DWARF source for the newer binary: a .dSYM bundle or a
-        /// separate ELF/Mach-O file carrying DWARF.
+        /// separate ELF/Mach-O file carrying DWARF. Default:
+        /// embedded DWARF, then a discovered separate debug file
+        /// (.gnu_debuglink / build-id in standard locations).
         #[arg(long, value_name = "PATH")]
         debug_info: Option<PathBuf>,
+        /// Additional root to search for the newer binary's
+        /// separate debug file (.build-id layout and mirrored
+        /// paths), repeatable, searched in the order given
+        /// before /usr/lib/debug.
+        #[arg(long = "debug-dir", value_name = "DIR")]
+        debug_dirs: Vec<PathBuf>,
+        /// Do not search standard locations for the newer
+        /// binary's separate debug file (.gnu_debuglink /
+        /// build-id).
+        #[arg(long = "no-debug-discovery")]
+        no_debug_discovery: bool,
         /// PDB file for PE binaries, verified against the binary's
         /// CodeView GUID/age. Default: a same-stem sibling PDB.
         #[arg(long, value_name = "FILE")]
@@ -223,10 +260,14 @@ fn run() -> Result<u8> {
             json,
             signatures,
             debug_info,
+            debug_dirs,
+            no_debug_discovery,
             pdb,
         } => {
             let options = kawim::ExtractOptions {
                 debug_info,
+                debug_dirs,
+                debug_discovery: !no_debug_discovery,
                 pdb,
                 public_types: Vec::new(),
                 suppressed_types: Vec::new(),
@@ -238,6 +279,9 @@ fn run() -> Result<u8> {
                     write_stderr(&format!("warning: {}", kawim::sanitize_terminal(warning)));
                 }
             }
+            for note in &report.transient_notes {
+                write_stderr(&format!("note: {}", kawim::sanitize_terminal(note)));
+            }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
@@ -248,12 +292,20 @@ fn run() -> Result<u8> {
                 );
                 text.push_str(&format!("{} exported symbol(s)\n", report.count));
                 if let Some(debug_info) = &report.debug_info {
+                    let debug_note = if debug_info.kind == "none" {
+                        "no debug info".to_string()
+                    } else {
+                        format!(
+                            "debug info: {}, {}",
+                            kawim::sanitize_terminal(&debug_info.kind),
+                            kawim::sanitize_terminal(&debug_info.origin)
+                        )
+                    };
                     text.push_str(&format!(
-                        "Signatures: {}/{} exported functions (debug info: {}, {}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}, proven for {}/{} functions\n",
+                        "Signatures: {}/{} exported functions ({}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}, proven for {}/{} functions\n",
                         debug_info.signatures,
                         debug_info.functions,
-                        kawim::sanitize_terminal(&debug_info.kind),
-                        kawim::sanitize_terminal(&debug_info.origin),
+                        debug_note,
                         debug_info.layouts_resolved,
                         debug_info.aggregates,
                         debug_info.noexcept_known,
@@ -302,12 +354,16 @@ fn run() -> Result<u8> {
             output,
             filter,
             debug_info,
+            debug_dirs,
+            no_debug_discovery,
             pdb,
             public_types,
             suppressed_types,
         } => {
             let options = kawim::ExtractOptions {
                 debug_info,
+                debug_dirs,
+                debug_discovery: !no_debug_discovery,
                 pdb,
                 public_types,
                 suppressed_types,
@@ -317,6 +373,9 @@ fn run() -> Result<u8> {
                 for warning in &info.warnings {
                     write_stderr(&format!("warning: {}", kawim::sanitize_terminal(warning)));
                 }
+            }
+            for note in &contract.transient_notes {
+                write_stderr(&format!("note: {}", kawim::sanitize_terminal(note)));
             }
             let yaml = contract.to_yaml()?;
             match output {
@@ -353,6 +412,8 @@ fn run() -> Result<u8> {
             against,
             format,
             debug_info,
+            debug_dirs,
+            no_debug_discovery,
             pdb,
             strict_signatures,
             min_signature_coverage,
@@ -372,6 +433,8 @@ fn run() -> Result<u8> {
             };
             let options = kawim::ExtractOptions {
                 debug_info,
+                debug_dirs,
+                debug_discovery: !no_debug_discovery,
                 pdb,
                 public_types: Vec::new(),
                 suppressed_types: Vec::new(),
@@ -388,6 +451,9 @@ fn run() -> Result<u8> {
             let contract = kawim::load_contract(&against)?;
             let report =
                 kawim::verify_with_all_options(&path, &contract, &options, &verify_options)?;
+            for note in &report.transient_notes {
+                write_stderr(&format!("note: {}", kawim::sanitize_terminal(note)));
+            }
             let text = match format {
                 ReportFormat::Text => kawim::render_verify_text(&report),
                 ReportFormat::Markdown => kawim::render_verify_markdown(&report),
