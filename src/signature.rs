@@ -307,6 +307,10 @@ impl Signature {
     }
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Debug-info provenance and signature coverage for a contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +328,11 @@ pub struct DebugInfoSummary {
     /// is the feature (see design doc).
     #[serde(default)]
     pub noexcept_known: usize,
+    /// Function groups with proven non-throwing provenance from
+    /// unwind/LSDA evidence (ELF only). One-directional: absence
+    /// is unverified, never noexcept=false.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub noexcept_proven: usize,
     /// Reachable aggregates recorded in the contract (schema v3).
     #[serde(default)]
     pub aggregates: usize,
@@ -361,6 +370,7 @@ impl DebugInfoSummary {
             signatures: 0,
             functions,
             noexcept_known: 0,
+            noexcept_proven: 0,
             aggregates: 0,
             layouts_resolved: 0,
             layouts_unresolved_pointer_only: 0,

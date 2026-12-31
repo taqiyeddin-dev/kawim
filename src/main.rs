@@ -120,6 +120,45 @@ enum Command {
         #[arg(long = "suppress-type", value_name = "NAME")]
         suppressed_types: Vec<String>,
     },
+    /// Behavioral witnesses: execute old and new binaries in
+    /// child harness processes and report proven behavioral
+    /// differences. Opt-in; `verify` never executes anything.
+    /// Linux only in this version. The harness is not a sandbox:
+    /// target code runs as the same user with full filesystem
+    /// and network access; only run binaries you trust.
+    ///
+    /// Exit codes: 0 = no witness found within budget (coverage,
+    /// not proof of compatibility), 2 = breaking, proven by a
+    /// behavioral witness, 1 = error.
+    Witness {
+        /// Path to the older binary.
+        #[arg(long, value_name = "PATH")]
+        old: PathBuf,
+        /// Path to the newer binary.
+        #[arg(long, value_name = "PATH")]
+        new: PathBuf,
+        /// Witness only this symbol (repeatable).
+        #[arg(long = "symbol", value_name = "NAME")]
+        symbols: Vec<String>,
+        /// Witness all common exported functions.
+        #[arg(long)]
+        all: bool,
+        /// Max inputs tried per symbol (at least 1).
+        #[arg(long, default_value_t = 64)]
+        budget: usize,
+        /// PRNG seed for the randomized input tail.
+        #[arg(long, default_value_t = 0x6b6177696d)]
+        seed: u64,
+        /// Per-call timeout in milliseconds (at least 1).
+        #[arg(long, default_value_t = 250)]
+        timeout: u64,
+        /// Probe signature-less symbols as single-integer-arg.
+        #[arg(long)]
+        unsafe_probe: bool,
+        /// Report format.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -153,6 +192,20 @@ fn write_stderr(text: &str) {
 }
 
 fn run() -> Result<u8> {
+    // Hidden harness mode for `witness`: loads one target library
+    // and answers call requests. Never user-facing.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw
+        .get(1)
+        .map(|a| a == "__witness-harness")
+        .unwrap_or(false)
+    {
+        let library = raw
+            .get(2)
+            .ok_or_else(|| anyhow::anyhow!("harness needs a library path"))?;
+        kawim::witness_harness_main(std::path::Path::new(library))?;
+        return Ok(0);
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
@@ -187,7 +240,7 @@ fn run() -> Result<u8> {
                 text.push_str(&format!("{} exported symbol(s)\n", report.count));
                 if let Some(debug_info) = &report.debug_info {
                     text.push_str(&format!(
-                        "Signatures: {}/{} exported functions (debug info: {}, {}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}\n",
+                        "Signatures: {}/{} exported functions (debug info: {}, {}); layouts {}/{} aggregates resolved; noexcept recorded for {}/{}, proven for {}/{} functions\n",
                         debug_info.signatures,
                         debug_info.functions,
                         kawim::sanitize_terminal(&debug_info.kind),
@@ -195,7 +248,9 @@ fn run() -> Result<u8> {
                         debug_info.layouts_resolved,
                         debug_info.aggregates,
                         debug_info.noexcept_known,
-                        debug_info.signatures
+                        debug_info.signatures,
+                        debug_info.noexcept_proven,
+                        debug_info.functions
                     ));
                 }
                 for s in &report.symbols {
@@ -330,6 +385,39 @@ fn run() -> Result<u8> {
             write_stdout(&text)?;
             // CI-friendly: breaking changes are a distinct exit code,
             // not a generic error.
+            Ok(report.exit_code())
+        }
+        Command::Witness {
+            old,
+            new,
+            symbols,
+            all,
+            budget,
+            seed,
+            timeout,
+            unsafe_probe,
+            format,
+        } => {
+            write_stderr(&format!(
+                "witness: executing {} and {} in child harness processes (not a sandbox: same user, full filesystem/network access)",
+                kawim::sanitize_terminal(&old.display().to_string()),
+                kawim::sanitize_terminal(&new.display().to_string())
+            ));
+            let options = kawim::WitnessOptions {
+                symbols,
+                all,
+                budget,
+                seed,
+                timeout_ms: timeout,
+                unsafe_probe,
+            };
+            let report = kawim::witness(&old, &new, &options)?;
+            let text = match format {
+                ReportFormat::Json => format!("{}\n", serde_json::to_string_pretty(&report)?),
+                ReportFormat::Markdown => kawim::render_witness_markdown(&report),
+                ReportFormat::Text => kawim::render_witness_text(&report),
+            };
+            write_stdout(&text)?;
             Ok(report.exit_code())
         }
     }

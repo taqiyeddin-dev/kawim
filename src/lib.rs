@@ -12,21 +12,27 @@
 
 mod contract;
 mod dwarf;
+mod noexcept;
 mod pdb;
 mod signature;
+mod witness;
 
 pub use contract::{
     compare_contracts, compare_contracts_with_options, contract_coverage, contract_layout_coverage,
-    contract_noexcept_coverage, extract, extract_bytes, extract_with_options, load_contract,
-    parse_contract, render_verify_markdown, render_verify_text, verify, verify_with_all_options,
-    verify_with_options, write_contract_atomic, Change, Constant, Contract, ContractSource,
-    ContractSymbol, CoverageGate, ExtractOptions, LayoutCoveragePair, SignatureCoverage, Summary,
-    VerifyOptions, VerifyReport, CONTRACT_SCHEMA_VERSION, MAX_CONTRACT_BYTES,
-    MIN_CONTRACT_SCHEMA_VERSION,
+    contract_noexcept_coverage, contract_noexcept_proven_coverage, extract, extract_bytes,
+    extract_with_options, load_contract, parse_contract, render_verify_markdown,
+    render_verify_text, verify, verify_with_all_options, verify_with_options,
+    write_contract_atomic, Change, Constant, Contract, ContractSource, ContractSymbol,
+    CoverageGate, ExtractOptions, LayoutCoveragePair, SignatureCoverage, Summary, VerifyOptions,
+    VerifyReport, CONTRACT_SCHEMA_VERSION, MAX_CONTRACT_BYTES, MIN_CONTRACT_SCHEMA_VERSION,
 };
 pub use signature::{
     Aggregate, AggregateBase, AggregateMember, Coverage, DebugInfoSummary, LayoutCoverage,
     Parameter, Reachability, Signature,
+};
+pub use witness::{
+    render_witness_markdown, render_witness_text, witness, witness_harness_main, SymbolWitness,
+    Witness, WitnessOptions, WitnessOutcome, WitnessReport,
 };
 
 use std::collections::{BTreeSet, HashMap};

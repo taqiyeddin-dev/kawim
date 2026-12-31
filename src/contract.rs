@@ -175,6 +175,12 @@ pub struct ContractSymbol {
     /// a `(name, arch)` group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Signature>,
+    /// Proven non-throwing provenance from unwind/LSDA evidence
+    /// (ELF only): a callsite action terminates on escape.
+    /// One-directional — false means unverified, never
+    /// noexcept=false. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noexcept_proven: bool,
 }
 
 fn default_true() -> bool {
@@ -436,6 +442,7 @@ fn build_contract(
         }
     }
     warnings.extend(analyze_warnings);
+    let proven_noexcept = crate::noexcept::proven_noexcept_addresses(bytes);
     warnings.sort();
     warnings.dedup();
     let symbols = entries
@@ -445,7 +452,12 @@ fn build_contract(
             let signature = signatures
                 .get(&(entry.symbol.name.clone(), arch.clone()))
                 .cloned();
+            let noexcept_proven = entry
+                .match_addresses
+                .iter()
+                .any(|addr| proven_noexcept.contains(addr));
             ContractSymbol {
+                noexcept_proven,
                 name: entry.symbol.name,
                 kind: entry.symbol.kind,
                 binding: entry.symbol.binding,
@@ -472,6 +484,7 @@ fn build_contract(
                 signatures: 0,
                 functions: 0,
                 noexcept_known: 0,
+                noexcept_proven: 0,
                 aggregates: 0,
                 layouts_resolved: 0,
                 layouts_unresolved_pointer_only: 0,
@@ -532,6 +545,13 @@ fn refresh_coverage(contract: &mut Contract) {
         debug_info.signatures = coverage.signatures;
         debug_info.functions = coverage.functions;
         debug_info.noexcept_known = noexcept_known_groups.len();
+        debug_info.noexcept_proven = contract
+            .symbols
+            .iter()
+            .filter(|s| s.noexcept_proven)
+            .map(|s| (s.name.clone(), s.arch.clone()))
+            .collect::<BTreeSet<_>>()
+            .len();
         debug_info.aggregates = layouts.aggregates;
         debug_info.layouts_resolved = layouts.resolved;
         debug_info.layouts_unresolved_pointer_only = layouts.unresolved_pointer_only;
@@ -566,6 +586,26 @@ pub fn contract_noexcept_coverage(contract: &Contract) -> Coverage {
     Coverage {
         signatures: known.len(),
         functions: signatures.len(),
+    }
+}
+
+/// Function groups with proven non-throwing provenance, out of
+/// exported function groups. Absence is unverified.
+pub fn contract_noexcept_proven_coverage(contract: &Contract) -> Coverage {
+    let mut functions: BTreeSet<Identity> = BTreeSet::new();
+    let mut proven: BTreeSet<Identity> = BTreeSet::new();
+    for symbol in &contract.symbols {
+        if matches!(symbol.kind.as_str(), "function" | "ifunc" | "export") {
+            let identity = (symbol.name.clone(), symbol.arch.clone());
+            functions.insert(identity.clone());
+            if symbol.noexcept_proven {
+                proven.insert(identity);
+            }
+        }
+    }
+    Coverage {
+        signatures: proven.len(),
+        functions: functions.len(),
     }
 }
 
@@ -1116,6 +1156,9 @@ pub struct VerifyReport {
     pub layout_coverage: LayoutCoveragePair,
     /// noexcept recorded / signed groups, both sides.
     pub noexcept_coverage: SignatureCoverage,
+    /// noexcept proven by unwind/LSDA evidence / function groups,
+    /// both sides. Absence is unverified, never noexcept=false.
+    pub noexcept_proven_coverage: SignatureCoverage,
     /// True when the contract predates schema v3 and layout/noexcept
     /// diffing was skipped. Omitted otherwise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2121,6 +2164,32 @@ pub fn compare_contracts_with_options(
                     );
                 }
 
+                // noexcept provenance (unwind/LSDA, ELF): proven in
+                // contract, absent in new = suspicious (refactoring
+                // alone removes it; never breaking). Appearance is
+                // compatible. Absence on both sides says nothing.
+                let old_proven = old_syms.iter().any(|s| s.noexcept_proven);
+                let new_proven = new_syms.iter().any(|s| s.noexcept_proven);
+                if old_proven && !new_proven {
+                    push(
+                        "suspicious",
+                        identity,
+                        "noexcept_provenance_lost",
+                        "noexcept provenance lost: proven non-throwing in contract (unwind/LSDA), no such evidence in new binary — noexcept may have been removed, or the function refactored".to_string(),
+                        false,
+                        &mut changes,
+                    );
+                } else if !old_proven && new_proven {
+                    push(
+                        "compatible",
+                        identity,
+                        "noexcept_provenance_gained",
+                        "noexcept provenance gained: proven non-throwing in new binary (unwind/LSDA)".to_string(),
+                        false,
+                        &mut changes,
+                    );
+                }
+
                 // Signature diffing (schema v2 contracts only; v1
                 // contracts have no signatures to diff against).
                 if old.schema_version >= 2 {
@@ -2434,6 +2503,10 @@ pub fn compare_contracts_with_options(
         noexcept_coverage: SignatureCoverage {
             contract: old_noexcept,
             current: new_noexcept,
+        },
+        noexcept_proven_coverage: SignatureCoverage {
+            contract: contract_noexcept_proven_coverage(old),
+            current: contract_noexcept_proven_coverage(new),
         },
         layout_diff_skipped,
         strict_signatures: options.strict_signatures,
@@ -3121,13 +3194,17 @@ fn layout_coverage_line(report: &VerifyReport) -> String {
         )
     };
     format!(
-        "Layouts: {} in contract, {} in new binary; noexcept recorded for {}/{} signatures in contract, {}/{} in new binary",
+        "Layouts: {} in contract, {} in new binary; noexcept recorded for {}/{} signatures in contract, {}/{} in new binary; noexcept proven (unwind/LSDA) for {}/{} functions in contract, {}/{} in new binary",
         fmt(&report.layout_coverage.contract),
         fmt(&report.layout_coverage.current),
         report.noexcept_coverage.contract.signatures,
         report.noexcept_coverage.contract.functions,
         report.noexcept_coverage.current.signatures,
-        report.noexcept_coverage.current.functions
+        report.noexcept_coverage.current.functions,
+        report.noexcept_proven_coverage.contract.signatures,
+        report.noexcept_proven_coverage.contract.functions,
+        report.noexcept_proven_coverage.current.signatures,
+        report.noexcept_proven_coverage.current.functions
     )
 }
 
@@ -3165,14 +3242,25 @@ fn verdict_qualifications(report: &VerifyReport) -> Vec<String> {
         ));
     }
     let noexcept = &report.noexcept_coverage;
+    let proven = &report.noexcept_proven_coverage;
     if noexcept.contract.signatures == 0
         && noexcept.current.signatures == 0
         && (noexcept.contract.functions > 0 || noexcept.current.functions > 0)
     {
-        qualifications.push(format!(
-            "noexcept unverified (recorded for 0/{} signatures in contract, 0/{} in new binary)",
-            noexcept.contract.functions, noexcept.current.functions
-        ));
+        if proven.contract.signatures == 0 && proven.current.signatures == 0 {
+            qualifications.push(format!(
+                "noexcept unverified (recorded for 0/{} signatures in contract, 0/{} in new binary; proven for 0 functions)",
+                noexcept.contract.functions, noexcept.current.functions
+            ));
+        } else {
+            qualifications.push(format!(
+                "noexcept partially verified (proven non-throwing for {}/{} functions in contract, {}/{} in new binary; the rest unverified — absence of evidence is not noexcept=false)",
+                proven.contract.signatures,
+                proven.contract.functions,
+                proven.current.signatures,
+                proven.current.functions
+            ));
+        }
     }
     qualifications
 }
@@ -3423,6 +3511,7 @@ mod tests {
             size: 64,
             constants: vec![Constant(0x1000)],
             signature: None,
+            noexcept_proven: false,
         }
     }
 

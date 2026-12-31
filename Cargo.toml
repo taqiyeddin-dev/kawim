@@ -1,6 +1,6 @@
 [package]
 name = "kawim"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 authors = ["Taqiyeddin Maatlia"]
 description = "Behavioral contract diffing for closed-source binaries"
@@ -9,7 +9,7 @@ repository = "https://github.com/taqiyeddin-dev/kawim"
 homepage = "https://crates.io/crates/kawim"
 documentation = "https://docs.rs/kawim"
 readme = "README.md"
-keywords = ["binary", "abi", "dwarf", "diff", "symbols"]
+keywords = ["binary", "abi", "dwarf", "symbols", "elf"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [
     ".github/**",

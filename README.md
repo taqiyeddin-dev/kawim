@@ -1,6 +1,18 @@
 # kawim
 
+[![CI](https://github.com/taqiyeddin-dev/kawim/actions/workflows/ci.yml/badge.svg)](https://github.com/taqiyeddin-dev/kawim/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/kawim.svg)](https://crates.io/crates/kawim)
+[![docs.rs](https://docs.rs/kawim/badge.svg)](https://docs.rs/kawim)
+[![lib.rs](https://img.shields.io/badge/lib.rs-kawim-blue.svg)](https://lib.rs/crates/kawim)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/kawim.svg)](#license)
+
 **See Beyond the Binary**
+
+- crates.io: https://crates.io/crates/kawim
+- lib.rs: https://lib.rs/crates/kawim
+- Documentation: https://docs.rs/kawim
+- Repository: https://github.com/taqiyeddin-dev/kawim
+- Releases: https://github.com/taqiyeddin-dev/kawim/releases
 
 kawim is a behavioral contract diffing tool for closed-source binaries.
 
@@ -22,12 +34,11 @@ the `kawim` binary on your `PATH`. Release archives are built by
 GitHub Actions for Linux (x86_64), Windows (x86_64), and macOS
 (Apple Silicon and Intel).
 
-Note: the v0.5.1 GitHub Release currently contains only source
-archives — its macOS arm64 build repeatedly failed to acquire a
-runner, so the platform archives and `SHA256SUMS` are missing
-pending a successful re-run (noted in the release notes). For
-v0.5.1 use `cargo install kawim`; pre-built archives are available
-for v0.5.0 and earlier.
+Note: the v0.5.1 GitHub Release contains only source archives —
+its platform builds repeatedly failed to acquire runners (noted
+in the release notes). Pre-built archives with `SHA256SUMS` are
+available for current releases; for v0.5.1 use
+`cargo install kawim --version 0.5.1`.
 
 ### Cargo
 
@@ -70,24 +81,25 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.6.3
+## Status: v0.6.4
 
-v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Two known gaps remain open in v0.6.3: removing
-`noexcept` is not detected (coverage `noexcept recorded for
-0/N`), and immediate constants are x86/x86-64 only — ARM64
-constants are designed, not implemented.
+platform archives. Known gaps remain open in v0.6.4: noexcept is proven only
+where unwind evidence exists (leaf functions are ambiguous),
+witnesses run on Linux only, and immediate constants are
+x86/x86-64 only — ARM64 constants are designed, not implemented.
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
 verification/diffing, and — when DWARF or PDB debug info is
-present — function signature extraction and ABI-level diffing. Deeper analysis
-(symbolic execution, fuzzing witnesses) is still planned.
+present — function signature extraction and ABI-level diffing.
+Behavioral witnesses (below) are implemented locally, not yet
+published; symbolic execution is still planned.
 
 - `kawim inspect <file>` lists the **exported symbols** of an ELF
   (`.so`), PE (`.dll`/`.exe`), or Mach-O (`.dylib`) binary, including
@@ -104,6 +116,38 @@ present — function signature extraction and ABI-level diffing. Deeper analysis
   contracts remain readable (layout/noexcept diffing is skipped
   for v1/v2, reduced tiers are disclosed for v3, and the report
   says so).
+- `kawim witness --old <file> --new <file>` (opt-in, Linux only in
+  this version; other platforms get an explicit unsupported error)
+  executes both binaries in child harness processes —
+  `verify` never executes anything — feeding deterministic inputs
+  derived from signatures and extracted constants (±1) to common
+  exported functions. The harness is **not a sandbox**: target code
+  runs as the same user with full filesystem and network access
+  (scrubbed environment, unique scratch working directory per
+  harness, resource limits, and process-group kill on
+  timeout/restart only keep a crashing or hanging target from
+  taking the comparison down with it); only run binaries you
+  trust. A library the harness cannot load (wrong architecture,
+  PE/Mach-O on Linux, unresolved dependencies) is a run error
+  (exit 1), never a witness. A differing outcome that reproduces
+  from fresh harness state is reported as **breaking, proven**
+  with the minimized input (exit 2); version-reporting functions
+  (whole-token `version` names such as `lib_version_number`, not
+  `conversion_rate`) are an expected-change class, never
+  breaking-proven; `errno` is compared only on error-indicating
+  returns; out-buffers are compared over the first 64 bytes only;
+  nondeterministic or stateful functions are detected by a
+  symmetric repeat-call check on both sides and claim no witness.
+  The report states how symbols were selected (explicit
+  `--symbol`, `--all`, statically suspicious/breaking, or a
+  bounded default sample) and flags any `--unsafe-probe` guessed
+  signature. No witness within budget exits 0 and is worded as
+  coverage, not proof of compatibility. Single calls only;
+  member/variadic/struct-by-value/`float`/`long double`/
+  function-pointer/mixed double-integer signatures are skipped
+  with stated reasons. `--format` accepts `text`, `markdown`,
+  and `json`; `--budget` and `--timeout` must be at least 1, and
+  an unknown `--symbol` name is an error.
 
 Signatures come from DWARF on ELF/Mach-O — embedded `.debug_*`,
 `__DWARF` sections / `.dSYM` bundles (auto-discovered next to the
@@ -172,7 +216,7 @@ not change the exit code: no producer encodes noexcept, so there
 is nothing the user can supply to fix it. If a contract did record
 noexcept values and the new binary records none, that is
 UNVERIFIED at exit 2, like total signature loss. Not implemented yet
-(see [PLAN.md](PLAN.md)): split DWARF `.dwp`/`.dwo`, default
+(see [PLAN.md](https://github.com/taqiyeddin-dev/kawim/blob/main/PLAN.md)): split DWARF `.dwp`/`.dwo`, default
 arguments, and pre/postconditions.
 Constants are only extracted on x86/x86-64; other architectures
 record an empty list (signatures work on any architecture with
@@ -446,13 +490,13 @@ unsupported contract schema version).
    const direction, library identity, schema v4. ✅ (v0.6.0,
    published)
 8. **Split DWARF, ARM64 constants** — designed, not implemented.
-9. **Deeper analysis (optional)** — symbolic execution, guided
-   fuzzing witnesses.
-10. **Distribution** — GitHub Releases ✅, crates.io ✅ (v0.5.1
-    archives pending, see Installation); Homebrew, winget/Scoop
-    planned.
+9. **Behavioral witnesses** — v0.6.4 (Linux harness;
+   Windows/macOS gated with an explicit unsupported error).
+   Symbolic execution still planned.
+10. **Distribution** — GitHub Releases ✅, crates.io ✅,
+    lib.rs ✅; Homebrew, winget/Scoop planned.
 
-See [PLAN.md](PLAN.md) for the full plan and [CHANGELOG.md](CHANGELOG.md)
+See [PLAN.md](https://github.com/taqiyeddin-dev/kawim/blob/main/PLAN.md) for the full plan and [CHANGELOG.md](https://github.com/taqiyeddin-dev/kawim/blob/main/CHANGELOG.md)
 for release notes.
 
 ## License
