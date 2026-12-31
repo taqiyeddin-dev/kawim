@@ -81,15 +81,15 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.6.5
+## Status: v0.7.0
 
-v0.6.5 makes `witness --budget` fill the remaining budget with seeded random input combinations after the fixed corpus, so a larger budget always tries more inputs. v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.7.0 changes the default verdict: it now quantifies the unproven C++ noexcept surface per side instead of a generic qualification, and adds `--strict-noexcept` as the opt-in strict mode where any unproven C++ noexcept is UNVERIFIED at exit 2 (measurement on real C++ libraries found 67-100% of exported C++ functions unproven, so strict is not the default). v0.6.5 makes `witness --budget` fill the remaining budget with seeded random input combinations after the fixed corpus, so a larger budget always tries more inputs. v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Known gaps remain open in v0.6.5: noexcept is proven only
+platform archives. Known gaps remain open in v0.7.0: noexcept is proven only
 where unwind evidence exists (leaf functions are ambiguous),
 witnesses run on Linux only, and immediate constants are
 x86/x86-64 only — ARM64 constants are designed, not implemented.
@@ -208,14 +208,18 @@ Extraction caps are loud: any truncation is a warning in the
 contract and the verify report, suspicious by default and breaking
 under `--strict-signatures`. `noexcept` is recorded as a
 tri-state, but DWARF/PDB as produced by gcc/clang/clang-cl do not
-encode it, so coverage normally reads `noexcept recorded for 0/N`
-and a noexcept-only change is not detected — the verdict line says
-so (`OK for the checked surface only … noexcept unverified`)
-rather than implying noexcept was checked. That qualification does
-not change the exit code: no producer encodes noexcept, so there
-is nothing the user can supply to fix it. If a contract did record
-noexcept values and the new binary records none, that is
-UNVERIFIED at exit 2, like total signature loss. Not implemented yet
+encode it, so coverage normally reads `noexcept recorded for 0/N`;
+unwind/LSDA evidence additionally proves some ELF functions
+non-throwing. Since v0.7.0, the default verdict states
+exactly how many C++ functions have noexcept neither recorded
+nor proven, per side, instead of a generic qualification;
+`--strict-noexcept` is the strict mode, where any such function
+makes the verdict **UNVERIFIED at exit 2**. Measurement on real
+C++ libraries found 67–100% of exported C++ functions unproven
+(see `docs/noexcept-strict-measurement.md`), so strict is
+opt-in: a strict default would fail every such library against
+itself. C symbols are unaffected, and loss of recorded
+noexcept values stays UNVERIFIED in both modes. Not implemented yet
 (see [PLAN.md](https://github.com/taqiyeddin-dev/kawim/blob/main/PLAN.md)): split DWARF `.dwp`/`.dwo`, default
 arguments, and pre/postconditions.
 Constants are only extracted on x86/x86-64; other architectures
@@ -438,10 +442,12 @@ values) with none recoverable from the new binary, or declared
 debug info unread with zero signatures on either side — makes the
 verdict `Result: UNVERIFIED` at exit 2, with the reason stated and
 an `unverified` list in JSON; the findings stay suspicious, not
-proven breaking. `noexcept` is normally `null` on both sides (0/N
-coverage), so a noexcept-only change produces no finding; the
-verdict line qualifies itself (`noexcept unverified`) instead of
-claiming a clean OK, without changing the exit code. A plain
+proven breaking. Since v0.7.0, the default verdict
+quantifies the unproven C++ noexcept surface
+(`noexcept_unverified_contract` / `noexcept_unverified_current`
+in JSON) and stays exit 0; `--strict-noexcept` makes any such
+function UNVERIFIED at exit 2, so for strict-mode users the
+exit code for that surface changes from 0 to 2. A plain
 symbol-only verify (no signatures on either side and no debug
 link) likewise stays exit 0 with the qualification stated.
 Anonymous aggregates are never breaking alone, strict included.

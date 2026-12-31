@@ -609,6 +609,41 @@ pub fn contract_noexcept_proven_coverage(contract: &Contract) -> Coverage {
     }
 }
 
+/// True for a C++-mangled exported name: Itanium (`_Z…`, Mach-O
+/// `__Z…`) or MSVC decorated (`?name@@…`). C symbols have no
+/// noexcept surface, so the strict noexcept verdict applies only
+/// to these.
+fn is_cpp_symbol(name: &str) -> bool {
+    name.starts_with("_Z")
+        || name.starts_with("__Z")
+        || (name.starts_with('?') && name.contains("@@"))
+}
+
+/// C++ function groups whose noexcept is neither recorded in
+/// debug info nor proven by unwind/LSDA evidence. Any such group
+/// is an unexamined noexcept surface.
+fn noexcept_unverified_cpp_count(contract: &Contract) -> usize {
+    let mut groups: BTreeSet<Identity> = BTreeSet::new();
+    let mut verified: BTreeSet<Identity> = BTreeSet::new();
+    for symbol in &contract.symbols {
+        if !matches!(symbol.kind.as_str(), "function" | "ifunc" | "export")
+            || !is_cpp_symbol(&symbol.name)
+        {
+            continue;
+        }
+        let identity = (symbol.name.clone(), symbol.arch.clone());
+        groups.insert(identity.clone());
+        let recorded = symbol
+            .signature
+            .as_ref()
+            .is_some_and(|sig| sig.noexcept.is_some());
+        if recorded || symbol.noexcept_proven {
+            verified.insert(identity);
+        }
+    }
+    groups.difference(&verified).count()
+}
+
 /// Write a contract file atomically: write to a temporary file in
 /// the target directory, then rename. A failed write leaves no
 /// partial or truncated contract behind.
@@ -1107,6 +1142,14 @@ fn is_zero(value: &usize) -> bool {
 pub struct VerifyOptions {
     pub strict_signatures: bool,
     pub min_signature_coverage: Option<u8>,
+    /// Strict noexcept mode: any C++ function whose noexcept is
+    /// neither recorded nor proven, on either side, makes the
+    /// verdict UNVERIFIED (exit 2). Off by default: measurement
+    /// on real C++ libraries showed 67–100% of exported C++
+    /// functions unproven, so a strict default would fail every
+    /// such library against itself. The default verdict instead
+    /// states the unproven counts explicitly.
+    pub strict_noexcept: bool,
     /// Verify-time allowlist overrides (reported as such).
     pub public_types: Vec<String>,
     pub suppressed_types: Vec<String>,
@@ -1171,6 +1214,16 @@ pub struct VerifyReport {
     pub min_signature_coverage: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_gate: Option<CoverageGate>,
+    /// True when `--strict-noexcept` was given. Omitted
+    /// otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_noexcept: bool,
+    /// C++ function groups whose noexcept is neither recorded nor
+    /// proven, per side. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub noexcept_unverified_contract: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub noexcept_unverified_current: usize,
     pub summary: Summary,
     /// Reasons the verdict is UNVERIFIED rather than OK: a surface
     /// the contract recorded (or the binary declares via a debug
@@ -2368,7 +2421,28 @@ pub fn compare_contracts_with_options(
             old_coverage.signatures, old_coverage.functions, new_coverage.functions
         ));
     }
-    if old_noexcept.signatures > 0 && new_noexcept.signatures == 0 && new_coverage.signatures > 0 {
+    // Strict noexcept mode (opt-in): any C++ function whose
+    // noexcept is neither recorded nor proven, on either side, is
+    // an unexamined surface — UNVERIFIED at exit 2. The default
+    // verdict states the counts instead (see
+    // verdict_qualifications): measurement on real C++ libraries
+    // found 67–100% of exported C++ functions unproven, so a
+    // strict default would fail every such library against
+    // itself. C symbols have no noexcept surface.
+    let noexcept_unverified_contract = noexcept_unverified_cpp_count(old);
+    let noexcept_unverified_current = noexcept_unverified_cpp_count(new);
+    let strict_noexcept_unverified = options.strict_noexcept
+        && (noexcept_unverified_contract > 0 || noexcept_unverified_current > 0);
+    if strict_noexcept_unverified {
+        unverified.push(format!(
+            "noexcept unverified: {noexcept_unverified_contract} C++ function(s) in contract and {noexcept_unverified_current} in new binary have noexcept neither recorded nor proven — strict noexcept mode (--strict-noexcept) does not accept this surface unchecked"
+        ));
+    }
+    if !strict_noexcept_unverified
+        && old_noexcept.signatures > 0
+        && new_noexcept.signatures == 0
+        && new_coverage.signatures > 0
+    {
         unverified.push(format!(
             "noexcept unverified: recorded for {} signature(s) in contract, 0 in new binary",
             old_noexcept.signatures
@@ -2512,6 +2586,9 @@ pub fn compare_contracts_with_options(
         strict_signatures: options.strict_signatures,
         min_signature_coverage: options.min_signature_coverage,
         coverage_gate,
+        strict_noexcept: options.strict_noexcept,
+        noexcept_unverified_contract,
+        noexcept_unverified_current,
         summary,
         unverified,
         warnings,
@@ -3229,9 +3306,10 @@ fn policy_lines(report: &VerifyReport) -> Vec<String> {
 
 /// Surfaces that were not checked but do not by themselves fail
 /// the run: the verdict must name them instead of implying a
-/// complete examination. noexcept unrecorded on both sides is
-/// the standing case — no producer encodes it, so failing every
-/// such verify would be unfixable noise; labeling it is not.
+/// complete examination. Unproven C++ noexcept is quantified
+/// in the default verdict; only `--strict-noexcept` promotes it
+/// to UNVERIFIED. For the recorded-coverage surface generally,
+/// the verdict labels what was not examined.
 fn verdict_qualifications(report: &VerifyReport) -> Vec<String> {
     let mut qualifications = Vec::new();
     let sig = &report.signature_coverage;
@@ -3243,7 +3321,14 @@ fn verdict_qualifications(report: &VerifyReport) -> Vec<String> {
     }
     let noexcept = &report.noexcept_coverage;
     let proven = &report.noexcept_proven_coverage;
-    if noexcept.contract.signatures == 0
+    if !report.strict_noexcept
+        && (report.noexcept_unverified_contract > 0 || report.noexcept_unverified_current > 0)
+    {
+        qualifications.push(format!(
+            "noexcept unverified for {} C++ function(s) in contract and {} in new binary (neither recorded nor proven; --strict-noexcept makes this UNVERIFIED)",
+            report.noexcept_unverified_contract, report.noexcept_unverified_current
+        ));
+    } else if noexcept.contract.signatures == 0
         && noexcept.current.signatures == 0
         && (noexcept.contract.functions > 0 || noexcept.current.functions > 0)
     {
@@ -4228,6 +4313,77 @@ symbols:
             !text.contains("Result: OK (no breaking changes)\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn cpp_noexcept_unproven_strict_mode_is_unverified_exit_2() {
+        // Strict noexcept mode (opt-in): a C++ function whose
+        // noexcept is neither recorded nor proven on either side
+        // must not read as OK, even partially proven elsewhere.
+        let cpp = contract(vec![csym_sig("_Z3fooi", sig("int", &[])), {
+            let mut proven = csym_sig("_Z3bari", sig("int", &[]));
+            proven.noexcept_proven = true;
+            proven
+        }]);
+        let options = VerifyOptions {
+            strict_noexcept: true,
+            ..Default::default()
+        };
+        let report = compare_contracts_with_options(&cpp, &cpp.clone(), &options);
+        assert!(report.has_breaking(), "{report:?}");
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(report.noexcept_unverified_contract, 1);
+        assert_eq!(report.noexcept_unverified_current, 1);
+        let text = render_verify_text(&report);
+        assert!(text.contains("Result: UNVERIFIED"), "{text}");
+        assert!(text.contains("--strict-noexcept"), "{text}");
+        assert!(!text.contains("Result: OK"), "{text}");
+    }
+
+    #[test]
+    fn cpp_noexcept_unproven_default_qualifies_with_counts() {
+        // Default verdict: quantified qualification, exit 0 —
+        // measurement showed a strict default would fail every
+        // real C++ library against itself.
+        let cpp = contract(vec![csym_sig("_Z3fooi", sig("int", &[]))]);
+        let report = compare_contracts(&cpp, &cpp.clone());
+        assert!(!report.has_breaking(), "{report:?}");
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.noexcept_unverified_contract, 1);
+        assert_eq!(report.noexcept_unverified_current, 1);
+        let text = render_verify_text(&report);
+        assert!(text.contains("noexcept unverified for 1 C++"), "{text}");
+        assert!(text.contains("--strict-noexcept"), "{text}");
+    }
+
+    #[test]
+    fn cpp_noexcept_proven_or_recorded_is_verified() {
+        // Proven by LSDA evidence on both sides.
+        let mut proven = csym_sig("_Z3fooi", sig("int", &[]));
+        proven.noexcept_proven = true;
+        let report = compare_contracts(&contract(vec![proven.clone()]), &contract(vec![proven]));
+        assert!(!report.has_breaking(), "{report:?}");
+        assert_eq!(report.noexcept_unverified_contract, 0);
+        // Recorded (even false = known throwing) on both sides.
+        let mut recorded = sig("int", &[]);
+        recorded.noexcept = Some(false);
+        let report = compare_contracts(
+            &contract(vec![csym_sig("_Z3fooi", recorded.clone())]),
+            &contract(vec![csym_sig("_Z3fooi", recorded)]),
+        );
+        assert!(!report.has_breaking(), "{report:?}");
+    }
+
+    #[test]
+    fn msvc_decorated_cpp_noexcept_unproven_is_unverified() {
+        let cpp = contract(vec![csym_sig("?foo@@YAHH@Z", sig("int", &[]))]);
+        let options = VerifyOptions {
+            strict_noexcept: true,
+            ..Default::default()
+        };
+        let report = compare_contracts_with_options(&cpp, &cpp.clone(), &options);
+        assert!(report.has_breaking(), "{report:?}");
+        assert_eq!(report.noexcept_unverified_current, 1);
     }
 
     #[test]

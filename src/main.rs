@@ -111,6 +111,15 @@ enum Command {
         /// this percentage (0-100).
         #[arg(long, value_name = "0-100", allow_hyphen_values = true)]
         min_signature_coverage: Option<String>,
+        /// Strict noexcept mode: any C++ function whose noexcept
+        /// is neither recorded in debug info nor proven by
+        /// unwind/LSDA evidence, on either side, makes the
+        /// verdict UNVERIFIED (exit 2). By default the verdict
+        /// instead states the unproven C++ counts explicitly and
+        /// stays exit 0, because most exported C++ functions in
+        /// real libraries carry no noexcept evidence at all.
+        #[arg(long)]
+        strict_noexcept: bool,
         /// Verify-time override: declare an aggregate type
         /// public/observable (repeatable).
         #[arg(long = "public-type", value_name = "NAME")]
@@ -347,6 +356,7 @@ fn run() -> Result<u8> {
             pdb,
             strict_signatures,
             min_signature_coverage,
+            strict_noexcept,
             public_types,
             suppressed_types,
         } => {
@@ -369,6 +379,7 @@ fn run() -> Result<u8> {
             let verify_options = kawim::VerifyOptions {
                 strict_signatures,
                 min_signature_coverage,
+                strict_noexcept,
                 public_types,
                 suppressed_types,
             };
