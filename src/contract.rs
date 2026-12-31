@@ -269,7 +269,10 @@ pub fn extract(path: &Path, filter: Option<&str>) -> Result<Contract> {
 pub(crate) type SmallCompareConstants = BTreeMap<String, BTreeSet<i64>>;
 
 /// Extract a contract plus the witness-only small comparison
-/// constants for its symbols, in one parse.
+/// constants for its symbols, in one parse. Only the Linux
+/// witness harness calls this; other platforms get the explicit
+/// unsupported-platform error before extraction.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn extract_for_witness(path: &Path) -> Result<(Contract, SmallCompareConstants)> {
     let bytes = read_input_capped(path)?;
     let basename = path
