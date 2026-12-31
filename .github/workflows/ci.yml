@@ -24,9 +24,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned; bump deliberately, clippy lints change between releases
         with:
-          toolchain: stable
+          toolchain: 1.101.0
           components: rustfmt, clippy
       - name: Format check
         run: cargo fmt --check
@@ -49,9 +49,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned; bump deliberately, clippy lints change between releases
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked --version 0.23.0
       - name: Audit dependencies
