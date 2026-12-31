@@ -5,6 +5,61 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.6.4 — 2026-12-31
+
+- **noexcept provenance** (ELF only): unwind/LSDA evidence that
+  terminates on escape (gcc empty callsite table under the C++
+  personality; clang landing pad calling the terminate helper)
+  records `noexcept_proven` per symbol. Disappearance in the new
+  binary is suspicious (`noexcept_provenance_lost`), never
+  breaking; appearance is compatible. Absence is unverified,
+  never noexcept=false — leaf noexcept functions leave no trace.
+  Coverage reports recorded and proven counts separately, and
+  the verdict qualifies itself when noexcept is only partially
+  proven. PE/Mach-O remain explicitly unverified for noexcept.
+
+
+- **Behavioral witnesses** (new opt-in subcommand): `kawim witness --old <file> --new <file>` executes
+  both binaries in child harness processes (synchronous
+  request/reply over a dedicated pipe the target's stdout/stderr
+  cannot forge, load handshake before the first call,
+  crash/timeout attribution, respawn, scrubbed environment,
+  unique scratch directory per harness, rlimits that fail the
+  spawn if they cannot be applied, process-group kill on
+  timeout/restart) and reports proven behavioral differences as
+  **breaking, proven** with a minimized input and exit code 2.
+  The harness is not a sandbox: target code runs as the same
+  user with full filesystem and network access. A library that
+  cannot be loaded (wrong architecture, PE/Mach-O on Linux,
+  unresolved dependencies) is a run error (exit 1), never a
+  crash witness. Inputs are deterministic (seeded) and derived
+  from signatures plus extracted constants ±1. `errno` is
+  compared only on error-indicating returns, version-reporting
+  functions (whole-token `version` names, not `conversion_rate`)
+  are expected-change (never breaking-proven), pointer returns
+  compare null/nonnull, out-buffers are 0xA5-prefilled,
+  NUL-terminated, and compared over the first 64 bytes only,
+  and nondeterministic or stateful functions are detected by a
+  symmetric repeat-call check on both sides and claim no
+  witness (slow-varying time-like functions are a stated
+  limitation); a witness is emitted only if the difference
+  reproduces from fresh harness state after minimization.
+  `float`, `long double`, and function-pointer signatures are
+  skipped with stated reasons instead of being called with the
+  wrong ABI. The report states the symbol selection mode and
+  flags `--unsafe-probe` guessed signatures. `--format`
+  accepts text, markdown, and JSON; `--budget`/`--timeout`
+  below 1 and unknown `--symbol` names are errors, and
+  duplicate `--symbol` names are deduplicated. No witness
+  within budget exits 0, worded as coverage, not compatibility.
+  Linux only in this version: Windows/macOS return an explicit
+  unsupported-platform error rather than an unsafe fallback.
+  `verify` never executes anything.
+
+- Discovery metadata for lib.rs/crates.io: keywords are now
+  `binary`, `abi`, `dwarf`, `symbols`, `elf`; categories remain
+  `command-line-utilities` and `development-tools`. README gains CI/crates.io/docs.rs/lib.rs/license badges and project links.
+
 ## 0.6.3 — 2026-12-31
 
 - **UNVERIFIED verdict** (verdict/exit-code behavior change):
