@@ -54,7 +54,8 @@ kawim inspect libfoo.so --signatures
 kawim extract libfoo.so --output foo.contract.yaml
 
 # 3. Verify the vendor's new version against that contract.
-#    Exit code 0 = no breaking changes, 2 = breaking, 1 = error.
+#    Exit code 0 = no breaking changes in the checked surface,
+#    2 = breaking or UNVERIFIED, 1 = error.
 kawim verify libfoo_v2.so --against foo.contract.yaml
 ```
 
@@ -69,15 +70,15 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.6.2
+## Status: v0.6.3
 
-v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Two known gaps remain open in v0.6.2: removing
+platform archives. Two known gaps remain open in v0.6.3: removing
 `noexcept` is not detected (coverage `noexcept recorded for
 0/N`), and immediate constants are x86/x86-64 only — ARM64
 constants are designed, not implemented.
@@ -120,7 +121,14 @@ breaking from PDB where DWARF would call it compatible — a bounded
 limitation of the PDB format, disclosed rather than guessed around. Stripped
 binaries simply have no signatures — coverage is always reported
 (`signatures for N/M exported functions`) and absence is classified
-as unverifiable, never as breaking by default. For CI gates that
+as unverifiable, never as proven breaking. But unverifiable is not
+OK: if the contract recorded signatures and the new binary yields
+none, or either side declares debug info kawim did not read (an
+unfollowed `.gnu_debuglink`, split DWARF, unsupported DWARF
+compression) with zero signatures recovered, the verdict is
+`Result: UNVERIFIED` with exit code 2 — kawim will not certify a
+surface it never examined. Partial signature loss stays suspicious
+at exit 0. For CI gates that
 can demand debug info, `verify --strict-signatures` treats
 unverifiable signatures as breaking (exit 2, clearly marked as
 strict-reclassified, not proven changes), and
@@ -157,8 +165,13 @@ contract and the verify report, suspicious by default and breaking
 under `--strict-signatures`. `noexcept` is recorded as a
 tri-state, but DWARF/PDB as produced by gcc/clang/clang-cl do not
 encode it, so coverage normally reads `noexcept recorded for 0/N`
-and a noexcept-only change is not detected — kawim reports that it
-does not know rather than implying no change. Not implemented yet
+and a noexcept-only change is not detected — the verdict line says
+so (`OK for the checked surface only … noexcept unverified`)
+rather than implying noexcept was checked. That qualification does
+not change the exit code: no producer encodes noexcept, so there
+is nothing the user can supply to fix it. If a contract did record
+noexcept values and the new binary records none, that is
+UNVERIFIED at exit 2, like total signature loss. Not implemented yet
 (see [PLAN.md](PLAN.md)): split DWARF `.dwp`/`.dwo`, default
 arguments, and pre/postconditions.
 Constants are only extracted on x86/x86-64; other architectures
@@ -370,15 +383,24 @@ changes between innocent rebuilds are not behavior changes.
 | Severity | Changes |
 |---|---|
 | **breaking** | symbol removed; kind changed; default GNU version (`@@`) removed/changed; library identity (SONAME/DLL name/install name) changed or removed; typedef retarget behind an unchanged name; signature changed (parameter count, variadic, calling convention, class, or a type where both declared and canonical types differ and both sides resolved); layout change (insert/remove/reorder/offset/type) in a by-value or public-signal aggregate; `noexcept` true→false where recorded |
-| **suspicious** | object size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type); layout change in a direct-pointer aggregate with no public-visibility signal; const narrowing; extraction truncation/cap warning; layout resolved in contract but unresolved in new binary; `noexcept` known→unknown |
+| **suspicious** | object size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type); declared debug info unread (`.gnu_debuglink` not followed, split DWARF, unsupported compression) with zero signatures recovered; layout change in a direct-pointer aggregate with no public-visibility signal; const narrowing; extraction truncation/cap warning; layout resolved in contract but unresolved in new binary; `noexcept` known→unknown |
 | **compatible** | symbol added; constants only added; function size changed (not ABI); signature newly available; parameter or typedef renamed; restrict-only or internal-tag-name changes; const widening; field appended inside existing padding; transitive-aggregate layout change (internal note); unmatched `--public-type`/`--suppress-type` entry (explicit warning) |
 
 Under `--strict-signatures`, suspicious layout/truncation/
 unverifiable findings are promoted to breaking (transitive layout
-to suspicious). `noexcept` is normally `null` on both sides (0/N
-coverage), so a noexcept-only change produces no finding at all —
-see Status. Anonymous aggregates are never breaking alone, strict
-included.
+to suspicious). Independently of strict mode, **total** loss of a
+recorded surface — contract signatures (or recorded `noexcept`
+values) with none recoverable from the new binary, or declared
+debug info unread with zero signatures on either side — makes the
+verdict `Result: UNVERIFIED` at exit 2, with the reason stated and
+an `unverified` list in JSON; the findings stay suspicious, not
+proven breaking. `noexcept` is normally `null` on both sides (0/N
+coverage), so a noexcept-only change produces no finding; the
+verdict line qualifies itself (`noexcept unverified`) instead of
+claiming a clean OK, without changing the exit code. A plain
+symbol-only verify (no signatures on either side and no debug
+link) likewise stays exit 0 with the qualification stated.
+Anonymous aggregates are never breaking alone, strict included.
 
 Signature comparison never guesses: identical type text is no
 change even when unresolved, and any other difference involving an
@@ -398,11 +420,14 @@ SUSPICIOUS (0)
 COMPATIBLE (0)
 
 Summary: 0 breaking, 0 suspicious, 0 compatible, 102 unchanged symbol group(s), 3 unchanged aggregate(s)
-Result: OK (no breaking changes)
+Result: OK for the checked surface only (no breaking changes; noexcept unverified (recorded for 0/102 signatures in contract, 0/102 in new binary))
 ```
 
-Exit codes, for CI: **0** = no breaking changes, **2** = breaking
-changes found, **1** = error (unreadable/malformed binary or contract,
+Exit codes, for CI: **0** = no breaking changes in the checked
+surface (the verdict line names any unchecked surface, e.g.
+`noexcept` at 0/N), **2** = breaking changes found or verdict
+UNVERIFIED (a recorded/declared surface could not be checked at
+all), **1** = error (unreadable/malformed binary or contract,
 unsupported contract schema version).
 
 ## Roadmap
