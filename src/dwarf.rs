@@ -811,7 +811,7 @@ fn candidate_paths(
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| {
-            if dir.is_absolute() {
+            if dir.is_absolute() || dir.has_root() {
                 dir.clone()
             } else {
                 std::env::current_dir()
