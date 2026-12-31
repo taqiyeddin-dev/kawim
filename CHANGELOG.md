@@ -5,6 +5,39 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.7.0 (unreleased)
+
+- **Default verdict changed (noexcept, quantified):** the
+  default `verify` verdict now states exactly how many C++
+  functions (Itanium- or MSVC-mangled names) have noexcept
+  neither recorded in debug info nor proven by unwind/LSDA
+  evidence, per side, instead of a generic qualification; the
+  JSON report carries `noexcept_unverified_contract` /
+  `noexcept_unverified_current` counts. Exit code stays 0 in
+  default mode. This changes what the default verdict means —
+  it now certifies only the checked surface with the unchecked
+  C++ noexcept surface counted — which is why this is a minor
+  (breaking, in 0.x) release, not a patch.
+- **`--strict-noexcept` is the strict mode:** with it, any such
+  C++ function on either side makes the verdict **UNVERIFIED
+  at exit 2**; partial proof elsewhere does not soften it.
+  For anyone relying on strict mode, the exit code for an
+  unproven-noexcept surface changes from 0 (default) to 2.
+  Measurement on real C++ libraries
+  (`docs/noexcept-strict-measurement.md`) found 67–100% of
+  exported C++ functions unproven — libstdc++ 4322/4502,
+  absl 1188/1223, snappy and boost_locale 100% — so a strict
+  default would fail every such library against itself; strict
+  is therefore opt-in. C symbols are unaffected (no noexcept
+  surface), loss of recorded noexcept values stays UNVERIFIED
+  in both modes, and C++ functions exported as `extern "C"`
+  carry no mangled name and cannot be identified as C++ from
+  the binary alone.
+- CI and release workflows pin the Rust toolchain to 1.101.0
+  instead of floating `stable`, so a new clippy lint in a
+  future stable cannot break CI unannounced; toolchain bumps
+  are now deliberate.
+
 ## 0.6.5 — 2026-12-31
 
 - `witness --budget` now fills the remaining budget with seeded

@@ -208,14 +208,18 @@ Extraction caps are loud: any truncation is a warning in the
 contract and the verify report, suspicious by default and breaking
 under `--strict-signatures`. `noexcept` is recorded as a
 tri-state, but DWARF/PDB as produced by gcc/clang/clang-cl do not
-encode it, so coverage normally reads `noexcept recorded for 0/N`
-and a noexcept-only change is not detected — the verdict line says
-so (`OK for the checked surface only … noexcept unverified`)
-rather than implying noexcept was checked. That qualification does
-not change the exit code: no producer encodes noexcept, so there
-is nothing the user can supply to fix it. If a contract did record
-noexcept values and the new binary records none, that is
-UNVERIFIED at exit 2, like total signature loss. Not implemented yet
+encode it, so coverage normally reads `noexcept recorded for 0/N`;
+unwind/LSDA evidence additionally proves some ELF functions
+non-throwing. In v0.7.0 (unreleased), the default verdict states
+exactly how many C++ functions have noexcept neither recorded
+nor proven, per side, instead of a generic qualification;
+`--strict-noexcept` is the strict mode, where any such function
+makes the verdict **UNVERIFIED at exit 2**. Measurement on real
+C++ libraries found 67–100% of exported C++ functions unproven
+(see `docs/noexcept-strict-measurement.md`), so strict is
+opt-in: a strict default would fail every such library against
+itself. C symbols are unaffected, and loss of recorded
+noexcept values stays UNVERIFIED in both modes. Not implemented yet
 (see [PLAN.md](https://github.com/taqiyeddin-dev/kawim/blob/main/PLAN.md)): split DWARF `.dwp`/`.dwo`, default
 arguments, and pre/postconditions.
 Constants are only extracted on x86/x86-64; other architectures
@@ -438,10 +442,12 @@ values) with none recoverable from the new binary, or declared
 debug info unread with zero signatures on either side — makes the
 verdict `Result: UNVERIFIED` at exit 2, with the reason stated and
 an `unverified` list in JSON; the findings stay suspicious, not
-proven breaking. `noexcept` is normally `null` on both sides (0/N
-coverage), so a noexcept-only change produces no finding; the
-verdict line qualifies itself (`noexcept unverified`) instead of
-claiming a clean OK, without changing the exit code. A plain
+proven breaking. In v0.7.0 (unreleased), the default verdict
+quantifies the unproven C++ noexcept surface
+(`noexcept_unverified_contract` / `noexcept_unverified_current`
+in JSON) and stays exit 0; `--strict-noexcept` makes any such
+function UNVERIFIED at exit 2, so for strict-mode users the
+exit code for that surface changes from 0 to 2. A plain
 symbol-only verify (no signatures on either side and no debug
 link) likewise stays exit 0 with the qualification stated.
 Anonymous aggregates are never breaking alone, strict included.
