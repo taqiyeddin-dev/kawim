@@ -1,6 +1,6 @@
 # Design: struct layout, noexcept, and ARM64 constants
 
-Status: **layout+noexcept implemented and published as v0.5.0 (schema v3); v0.5.1 was a docs-status correction; ARM64 constants designed only, not implemented. noexcept remains unaddressed at 0/N coverage in published versions and local v0.6.0.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null`.
+Status: **layout+noexcept implemented and published as v0.5.0 (schema v3); v0.5.1 was a docs-status correction; ARM64 constants designed only, not implemented. noexcept recorded coverage remains 0/N (no producer encodes it); v0.6.4 adds one-directional unwind/LSDA provenance (`noexcept_proven`, ELF only): terminate-on-escape callsite evidence proves non-throwing, disappearance is suspicious, absence is unverified — leaf functions remain ambiguous.** Spike passed with amendments (folded in below). Implementation amendment: there is no standard `DW_AT_thrown_types` attribute; the DWARF mechanism is `DW_TAG_thrown_type` child entries, so thrown-type children record `noexcept: false`, absence records `null`, and no current DWARF producer yields `true`. PDB records `null`.
 Gate order
 as before: design → spike → implementation → publish only on explicit
 approval, merge only after Linux, Windows, and macOS CI each actually
