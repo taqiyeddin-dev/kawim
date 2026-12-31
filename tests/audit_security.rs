@@ -27,6 +27,7 @@ fn contract(symbols: Vec<ContractSymbol>, aggregates: Vec<Aggregate>) -> Contrac
         aggregates,
         public_types: Vec::new(),
         suppressed_types: Vec::new(),
+        transient_notes: Vec::new(),
     }
 }
 

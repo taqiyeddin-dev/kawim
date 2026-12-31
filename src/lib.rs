@@ -88,6 +88,10 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug_info: Option<DebugInfoSummary>,
     pub symbols: Vec<Symbol>,
+    /// Stderr-only notes from signature extraction (rejected
+    /// discovery candidates on success). Never serialized.
+    #[serde(skip)]
+    pub transient_notes: Vec<String>,
 }
 
 /// Inspect the exported symbols of the binary at `path`.
@@ -113,7 +117,11 @@ pub fn inspect_with_options(
     let mut report =
         inspect_bytes(&bytes).with_context(|| format!("cannot parse '{}'", path.display()))?;
     report.file = path.display().to_string();
-    if signatures || options.debug_info.is_some() || options.pdb.is_some() {
+    if signatures
+        || options.debug_info.is_some()
+        || options.pdb.is_some()
+        || !options.debug_dirs.is_empty()
+    {
         // Reuse contract extraction for signature matching so inspect
         // and extract can never disagree.
         let contract = extract_with_options(path, None, options)?;
@@ -143,6 +151,7 @@ pub fn inspect_with_options(
             };
         }
         report.debug_info = contract.source.debug_info.clone();
+        report.transient_notes = contract.transient_notes.clone();
     }
     if let Some(filter) = filter {
         report.symbols.retain(|s| s.name.contains(filter));
@@ -283,6 +292,7 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<Report> {
         count: symbols.len(),
         debug_info: None,
         symbols,
+        transient_notes: Vec::new(),
     })
 }
 
@@ -1015,6 +1025,7 @@ mod tests {
                 arch: None,
                 signature: None,
             }],
+            transient_notes: Vec::new(),
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();

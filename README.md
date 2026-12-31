@@ -81,25 +81,28 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.7.0
+## Status: v0.8.0
 
-v0.7.0 changes the default verdict: it now quantifies the unproven C++ noexcept surface per side instead of a generic qualification, and adds `--strict-noexcept` as the opt-in strict mode where any unproven C++ noexcept is UNVERIFIED at exit 2 (measurement on real C++ libraries found 67-100% of exported C++ functions unproven, so strict is not the default). v0.6.5 makes `witness --budget` fill the remaining budget with seeded random input combinations after the fixed corpus, so a larger budget always tries more inputs. v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.8.0 adds separate debug file discovery: stripped ELF binaries have their debug file found automatically via `.gnu_debuglink` and GNU build-id in standard locations (`--debug-dir` roots and `/usr/lib/debug`), identity-verified before use, so distro libraries with debug packages installed recover signatures instead of verifying UNVERIFIED for a file that was never looked for; `--no-debug-discovery` restores the previous behaviour. v0.7.0 changes the default verdict: it now quantifies the unproven C++ noexcept surface per side instead of a generic qualification, and adds `--strict-noexcept` as the opt-in strict mode where any unproven C++ noexcept is UNVERIFIED at exit 2 (measurement on real C++ libraries found 67-100% of exported C++ functions unproven, so strict is not the default). v0.6.5 makes `witness --budget` fill the remaining budget with seeded random input combinations after the fixed corpus, so a larger budget always tries more inputs. v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Known gaps remain open in v0.7.0: noexcept is proven only
-where unwind evidence exists (leaf functions are ambiguous),
-witnesses run on Linux only, and immediate constants are
-x86/x86-64 only — ARM64 constants are designed, not implemented.
+platform archives. Known gaps remain open in v0.8.0: noexcept is proven only
+where unwind evidence exists (leaf functions are ambiguous, PE/Mach-O
+unverified), witnesses run on Linux only, immediate constants are
+x86/x86-64 only — ARM64 constants are designed, not implemented —
+and split DWARF, zstd-compressed DWARF and debuginfod fetching are
+not implemented. See `docs/design-debuglink-discovery.md` for the
+discovery design and its stated limits.
 
 This is not the final product. It implements exported-symbol
 extraction, behavioral-contract extraction, compatibility
 verification/diffing, and — when DWARF or PDB debug info is
 present — function signature extraction and ABI-level diffing.
-Behavioral witnesses (below) are implemented locally, not yet
-published; symbolic execution is still planned.
+Behavioral witnesses (below) shipped in v0.6.4; symbolic
+execution is still planned.
 
 - `kawim inspect <file>` lists the **exported symbols** of an ELF
   (`.so`), PE (`.dll`/`.exe`), or Mach-O (`.dylib`) binary, including
@@ -151,7 +154,11 @@ published; symbolic execution is still planned.
 
 Signatures come from DWARF on ELF/Mach-O — embedded `.debug_*`,
 `__DWARF` sections / `.dSYM` bundles (auto-discovered next to the
-binary), or an explicit `--debug-info <path>` — and from PDB on PE:
+binary), a discovered separate debug file for stripped ELF
+binaries (`.gnu_debuglink` / build-id searched in gdb's order:
+`.build-id` layout, beside the binary, `.debug` subdirectory,
+mirrored path under `--debug-dir` roots and `/usr/lib/debug`),
+or an explicit `--debug-info <path>` — and from PDB on PE:
 an explicit `--pdb <path>` or a same-stem sibling PDB, verified
 exactly against the binary's CodeView GUID/age before any signature
 is read. A mismatched PDB is a hard error, never a warning: a stale
@@ -162,13 +169,26 @@ equals the canonical type; a typedef rename is invisible (the ABI
 did not change), a typedef retarget is still caught, and renaming
 an internal aggregate tag behind a public typedef can read as
 breaking from PDB where DWARF would call it compatible — a bounded
-limitation of the PDB format, disclosed rather than guessed around. Stripped
-binaries simply have no signatures — coverage is always reported
+limitation of the PDB format, disclosed rather than guessed around.
+A discovered debug file is trusted only after identity
+verification (build-id and/or debuglink CRC, architecture, ELF
+class/endianness); a candidate that does not verify is skipped,
+never attached. Identity proves consistency, not authenticity: a
+crafted debug file can carry a copied build-id and matching CRC,
+so discovery is not a defence against an attacker who can write
+into a searched location. Because discovery depends on what is
+installed, the same binary extracted on a machine with debug
+packages (dbgsym/debuginfo) records signatures and without them
+records none; `source.debug_info.origin` (`debuglink` /
+`build-id` / `embedded` / `external-file` / `dsym` / `none`) says
+which happened, and `--no-debug-discovery` restores
+machine-independent extraction for CI. Stripped
+binaries without a found debug file simply have no signatures — coverage is always reported
 (`signatures for N/M exported functions`) and absence is classified
 as unverifiable, never as proven breaking. But unverifiable is not
 OK: if the contract recorded signatures and the new binary yields
 none, or either side declares debug info kawim did not read (an
-unfollowed `.gnu_debuglink`, split DWARF, unsupported DWARF
+unresolved `.gnu_debuglink`, split DWARF, unsupported DWARF
 compression) with zero signatures recovered, the verdict is
 `Result: UNVERIFIED` with exit code 2 — kawim will not certify a
 surface it never examined. Partial signature loss stays suspicious
@@ -245,6 +265,12 @@ kawim inspect foo.dll --signatures --pdb foo.pdb
 
 # Extract a behavioral contract from the version you ship today
 kawim extract libfoo.so --output foo.contract.yaml
+
+# Separate debug info for stripped ELF binaries is discovered
+# automatically (.gnu_debuglink / build-id, standard locations);
+# add search roots or opt out explicitly:
+kawim extract libfoo.so --debug-dir /path/to/debug/root --output foo.contract.yaml
+kawim extract libfoo.so --no-debug-discovery --output foo.contract.yaml
 
 # With separate debug info (ELF debug file or .dSYM bundle;
 # identity-verified by build-id / debuglink CRC / UUID)
@@ -431,7 +457,7 @@ changes between innocent rebuilds are not behavior changes.
 | Severity | Changes |
 |---|---|
 | **breaking** | symbol removed; kind changed; default GNU version (`@@`) removed/changed; library identity (SONAME/DLL name/install name) changed or removed; typedef retarget behind an unchanged name; signature changed (parameter count, variadic, calling convention, class, or a type where both declared and canonical types differ and both sides resolved); layout change (insert/remove/reorder/offset/type) in a by-value or public-signal aggregate; `noexcept` true→false where recorded |
-| **suspicious** | object size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type); declared debug info unread (`.gnu_debuglink` not followed, split DWARF, unsupported compression) with zero signatures recovered; layout change in a direct-pointer aggregate with no public-visibility signal; const narrowing; extraction truncation/cap warning; layout resolved in contract but unresolved in new binary; `noexcept` known→unknown |
+| **suspicious** | object size changed (both known); constants removed; binding changed; version set changed without losing the default; versioning introduced; signature present in contract but unverifiable in the new binary (stripped / unresolved type); declared debug info unread (unresolved `.gnu_debuglink`, split DWARF, unsupported compression) with zero signatures recovered; layout change in a direct-pointer aggregate with no public-visibility signal; const narrowing; extraction truncation/cap warning; layout resolved in contract but unresolved in new binary; `noexcept` known→unknown |
 | **compatible** | symbol added; constants only added; function size changed (not ABI); signature newly available; parameter or typedef renamed; restrict-only or internal-tag-name changes; const widening; field appended inside existing padding; transitive-aggregate layout change (internal note); unmatched `--public-type`/`--suppress-type` entry (explicit warning) |
 
 Under `--strict-signatures`, suspicious layout/truncation/

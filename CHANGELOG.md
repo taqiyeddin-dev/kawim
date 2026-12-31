@@ -5,6 +5,47 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.8.0 — 2026-12-31
+
+- **Separate debug file discovery (verdict change):** stripped ELF
+  binaries now have their separate debug file found automatically
+  via `.gnu_debuglink` and GNU build-id, searched in gdb's order
+  (`.build-id` layout, beside the binary, `.debug` subdirectory,
+  mirrored path) under repeatable `--debug-dir` roots (at most 16)
+  and `/usr/lib/debug` on Unix. A candidate is attached only after
+  positive identity verification (build-id and/or debuglink CRC,
+  architecture, ELF class/endianness); mismatches are skipped,
+  never attached, and explicit `--debug-info` mismatch stays a
+  hard error. Libraries that previously verified UNVERIFIED at
+  exit 2 solely because the debug file was never looked for now
+  recover signatures and can exit 0 once debug packages
+  (dbgsym/debuginfo) are installed; when no matching file exists
+  the verdict stays UNVERIFIED at exit 2 with a not-found warning
+  naming the remedy. `--no-debug-discovery` restores the previous
+  behaviour for machine-independent contracts. This changes what
+  the default verdict certifies in the field, so it belongs in a
+  minor release, not a patch.
+- Contract `source.debug_info.origin` gains `debuglink` and
+  `build-id`; kind/origin read `none`/`none` when no DWARF was
+  read (previously a misleading `dwarf`/`embedded`). The
+  unresolved-debuglink warning text changes from "not followed
+  (not implemented)" to a not-found message; contracts recorded
+  with the old text still verify UNVERIFIED, with a re-extract
+  remedy stated for the contract side. Both-sides-unresolved
+  merges into one suspicious finding (summary counts change).
+  Per-symbol `signature_available` findings are suppressed when
+  the contract recorded no signatures, replaced by a verdict
+  qualification ("signatures not compared: contract recorded
+  none, new binary has M/N", qualified OK at exit 0).
+- Library API: `ExtractOptions` gains `debug_dirs` and
+  `debug_discovery` fields (breaking for downstream struct-literal
+  construction without `..Default::default()`); `Contract`,
+  `Report` and `VerifyReport` gain a non-serialized
+  `transient_notes` field. Flag combinations that would silently
+  do nothing (`--debug-info` with `--debug-dir`, `--pdb` with
+  `--debug-dir`, nonexistent `--debug-dir`, more than 16 roots)
+  are clean errors; `inspect --debug-dir` implies `--signatures`.
+
 ## 0.7.0 — 2026-12-31
 
 - **Default verdict changed (noexcept, quantified):** the

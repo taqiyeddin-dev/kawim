@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::dwarf::{collect_signatures, ExportRef};
+use crate::dwarf::{collect_signatures, DiscoveryOptions, ExportRef};
 use crate::signature::{
     strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage, Reachability, Signature,
 };
@@ -35,12 +35,22 @@ pub const CONTRACT_SCHEMA_VERSION: u32 = 4;
 pub const MIN_CONTRACT_SCHEMA_VERSION: u32 = 1;
 
 /// Options controlling debug-info signature extraction.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Explicit DWARF source: a `.dSYM` bundle or a separate
-    /// ELF/Mach-O file carrying DWARF. Without it, embedded DWARF
-    /// and a sibling `<file>.dSYM` are used when present.
+    /// ELF/Mach-O file carrying DWARF. Without it, embedded DWARF,
+    /// a discovered separate debug file (`.gnu_debuglink` /
+    /// build-id, standard locations), and a sibling `<file>.dSYM`
+    /// are used when present.
     pub debug_info: Option<PathBuf>,
+    /// Additional roots searched for separate debug files
+    /// (`--debug-dir`, repeatable, at most 16), in the order given
+    /// before the system debug root.
+    pub debug_dirs: Vec<PathBuf>,
+    /// Separate-debug-file discovery switch. On by default;
+    /// `--no-debug-discovery` clears it for machine-independent
+    /// contracts.
+    pub debug_discovery: bool,
     /// Explicit PDB file for PE binaries, verified against the
     /// binary's CodeView GUID/age. Without it, a same-stem sibling
     /// PDB (or the RSDS basename beside the binary) is used when
@@ -52,6 +62,19 @@ pub struct ExtractOptions {
     /// Aggregate names declared internal (`--suppress-type`,
     /// repeatable): excluded from layout diffing entirely.
     pub suppressed_types: Vec<String>,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        ExtractOptions {
+            debug_info: None,
+            debug_dirs: Vec::new(),
+            debug_discovery: true,
+            pdb: None,
+            public_types: Vec::new(),
+            suppressed_types: Vec::new(),
+        }
+    }
 }
 
 /// Does an allowlist entry name this aggregate? Accepts the full
@@ -206,6 +229,12 @@ pub struct Contract {
     /// Maintainer-declared internal types (schema v4 allowlist).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suppressed_types: Vec<String>,
+    /// Stderr-only notes from extraction (rejected discovery
+    /// candidates on success, unused `--debug-dir` roots). Never
+    /// serialized: contract bytes must not depend on stale files
+    /// near the binary.
+    #[serde(skip)]
+    pub transient_notes: Vec<String>,
 }
 
 impl Contract {
@@ -313,6 +342,35 @@ fn build_contract(
             "--pdb and --debug-info cannot be used together: --pdb is for PE binaries, --debug-info for ELF/Mach-O"
         ));
     }
+    if options.debug_info.is_some() && !options.debug_dirs.is_empty() {
+        return Err(anyhow!(
+            "--debug-info and --debug-dir cannot be used together: pass an explicit debug file or search roots, not both"
+        ));
+    }
+    if options.pdb.is_some() && !options.debug_dirs.is_empty() {
+        return Err(anyhow!(
+            "--pdb and --debug-dir cannot be used together: --pdb is for PE binaries, --debug-dir for ELF separate debug files"
+        ));
+    }
+    if !options.debug_discovery && !options.debug_dirs.is_empty() {
+        return Err(anyhow!(
+            "--debug-dir and --no-debug-discovery cannot be used together: the roots would never be searched"
+        ));
+    }
+    if options.debug_dirs.len() > 16 {
+        return Err(anyhow!(
+            "too many --debug-dir roots: {} given, at most 16 are searched",
+            options.debug_dirs.len()
+        ));
+    }
+    for root in &options.debug_dirs {
+        if !root.is_dir() {
+            return Err(anyhow!(
+                "--debug-dir '{}' is not an existing directory",
+                root.display()
+            ));
+        }
+    }
     let (format, entries, library_name, analyze_warnings) = analyze_bytes(bytes)?;
     let exports: Vec<ExportRef> = entries
         .iter()
@@ -330,72 +388,90 @@ fn build_contract(
         .collect();
     // PE signatures come from PDB; ELF/Mach-O from DWARF. Each
     // collector rejects the other format's flag with a clean error.
-    let (signatures, mut aggregates, debug_kind, debug_origin, mut warnings) = if format == "PE" {
-        if options.debug_info.is_some() {
-            return Err(anyhow!(
+    let (signatures, mut aggregates, debug_kind, debug_origin, mut warnings, transient_notes) =
+        if format == "PE" {
+            if options.debug_info.is_some() {
+                return Err(anyhow!(
                 "--debug-info does not apply to PE binaries; use --pdb for PDB signature extraction"
             ));
-        }
-        match crate::pdb::collect_signatures(
-            bytes,
-            &format,
-            &exports,
-            binary_path,
-            options.pdb.as_deref(),
-            &options.public_types,
-        )? {
-            Some(outcome) => (
-                outcome.signatures,
-                outcome.aggregates,
-                "pdb",
-                outcome.origin,
-                outcome.warnings,
-            ),
-            None => (
-                BTreeMap::new(),
-                Vec::new(),
-                "none",
-                "none".to_string(),
-                Vec::new(),
-            ),
-        }
-    } else {
-        // Reject --pdb for non-PE even though the DWARF collector
-        // would ignore it.
-        if options.pdb.is_some() {
-            crate::pdb::collect_signatures(
+            }
+            if !options.debug_dirs.is_empty() {
+                return Err(anyhow!(
+                "--debug-dir does not apply to PE binaries; use --pdb for PDB signature extraction"
+            ));
+            }
+            match crate::pdb::collect_signatures(
                 bytes,
                 &format,
                 &exports,
                 binary_path,
                 options.pdb.as_deref(),
                 &options.public_types,
-            )?;
-        }
-        match collect_signatures(
-            bytes,
-            &format,
-            &exports,
-            binary_path,
-            options.debug_info.as_deref(),
-            &options.public_types,
-        )? {
-            Some(outcome) => (
-                outcome.signatures,
-                outcome.aggregates,
-                "dwarf",
-                outcome.origin,
-                outcome.warnings,
-            ),
-            None => (
-                BTreeMap::new(),
-                Vec::new(),
-                "none",
-                "none".to_string(),
-                Vec::new(),
-            ),
-        }
-    };
+            )? {
+                Some(outcome) => (
+                    outcome.signatures,
+                    outcome.aggregates,
+                    "pdb".to_string(),
+                    outcome.origin,
+                    outcome.warnings,
+                    Vec::new(),
+                ),
+                None => (
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "none".to_string(),
+                    "none".to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            // Reject --pdb for non-PE even though the DWARF collector
+            // would ignore it.
+            if options.pdb.is_some() {
+                crate::pdb::collect_signatures(
+                    bytes,
+                    &format,
+                    &exports,
+                    binary_path,
+                    options.pdb.as_deref(),
+                    &options.public_types,
+                )?;
+            }
+            let discovery = DiscoveryOptions {
+                debug_dirs: &options.debug_dirs,
+                // Path-less extraction performs no discovery; that
+                // case is handled inside the collector so its warning
+                // can say why.
+                enabled: options.debug_discovery,
+            };
+            match collect_signatures(
+                bytes,
+                &format,
+                &exports,
+                binary_path,
+                options.debug_info.as_deref(),
+                &options.public_types,
+                &discovery,
+            )? {
+                Some(outcome) => (
+                    outcome.signatures,
+                    outcome.aggregates,
+                    outcome.kind,
+                    outcome.origin,
+                    outcome.warnings,
+                    outcome.transient_notes,
+                ),
+                None => (
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "none".to_string(),
+                    "none".to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            }
+        };
     // Allowlist: suppressed types leave the contract entirely;
     // public types gain the observable signal.
     let suppressed_matched: Vec<bool> = options
@@ -479,7 +555,7 @@ fn build_contract(
             format,
             library_name,
             debug_info: Some(DebugInfoSummary {
-                kind: debug_kind.to_string(),
+                kind: debug_kind,
                 origin: debug_origin,
                 signatures: 0,
                 functions: 0,
@@ -502,6 +578,7 @@ fn build_contract(
         aggregates,
         public_types: options.public_types.clone(),
         suppressed_types: options.suppressed_types.clone(),
+        transient_notes,
     };
     refresh_coverage(&mut contract);
     Ok(contract)
@@ -1239,6 +1316,10 @@ pub struct VerifyReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub changes: Vec<Change>,
+    /// Stderr-only notes from extracting the new binary (rejected
+    /// discovery candidates on success). Never serialized.
+    #[serde(skip)]
+    pub transient_notes: Vec<String>,
 }
 
 impl VerifyReport {
@@ -1903,6 +1984,10 @@ pub fn compare_contracts_with_options(
 ) -> VerifyReport {
     let old_groups = group_symbols(old);
     let new_groups = group_symbols(new);
+    // When the contract recorded no signatures at all, per-symbol
+    // signature_available findings are one fact repeated per
+    // exported function; the verdict qualification states it once.
+    let contract_recorded_signatures = contract_coverage(old).signatures;
     let mut changes: Vec<Change> = Vec::new();
     // Library identity: consumers link/load by SONAME / install
     // name / DLL name, so a change (or removal) is breaking even
@@ -2295,14 +2380,16 @@ pub fn compare_contracts_with_options(
                             );
                         }
                         (None, Some(new_sig)) => {
-                            push(
-                                "compatible",
-                                identity,
-                                "signature_available",
-                                format!("signature now available: {}", new_sig.display()),
-                                false,
-                                &mut changes,
-                            );
+                            if contract_recorded_signatures > 0 {
+                                push(
+                                    "compatible",
+                                    identity,
+                                    "signature_available",
+                                    format!("signature now available: {}", new_sig.display()),
+                                    false,
+                                    &mut changes,
+                                );
+                            }
                         }
                         (None, None) => {}
                     }
@@ -2448,10 +2535,13 @@ pub fn compare_contracts_with_options(
             old_noexcept.signatures
         ));
     }
-    // Declared-but-unread debug info (.gnu_debuglink not followed,
+    // Declared-but-unread debug info (unresolved .gnu_debuglink,
     // split DWARF, unsupported compression) with zero signatures
     // recovered: the binary says debug info exists and kawim did
-    // not read it, even when the contract also has none.
+    // not read it, even when the contract also has none. Both
+    // sides unresolved merge into one finding naming both sides;
+    // UNVERIFIED reasons stay per side with 0/N counts.
+    let mut unresolved_sides: Vec<(&str, Vec<String>, usize)> = Vec::new();
     for (side, contract, coverage) in [
         ("contract", old, old_coverage),
         ("new binary", new, new_coverage),
@@ -2459,7 +2549,7 @@ pub fn compare_contracts_with_options(
         if coverage.signatures > 0 || coverage.functions == 0 {
             continue;
         }
-        let unresolved: Vec<&String> = contract
+        let unresolved: Vec<String> = contract
             .source
             .debug_info
             .as_ref()
@@ -2470,38 +2560,45 @@ pub fn compare_contracts_with_options(
                         w.contains(".gnu_debuglink present but")
                             || w.contains("signatures from it are unavailable")
                     })
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default();
-        if unresolved.is_empty() {
-            continue;
+        if !unresolved.is_empty() {
+            unresolved_sides.push((side, unresolved, coverage.functions));
         }
+    }
+    if !unresolved_sides.is_empty() {
         let strict = options.strict_signatures;
+        let detail = unresolved_sides
+            .iter()
+            .map(|(side, causes, functions)| {
+                format!(
+                    "debug info unresolved in {side}: {}; signatures 0/{functions}",
+                    causes.join("; ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         changes.push(Change {
             severity: if strict { "breaking" } else { "suspicious" }.to_string(),
             symbol: "(debug info)".to_string(),
             arch: None,
             change: "debug_info_unresolved".to_string(),
             strict_reclassified: strict,
-            detail: format!(
-                "debug info unresolved in {side}: {}; signatures 0/{}",
-                unresolved
-                    .iter()
-                    .map(|w| w.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                coverage.functions
-            ),
+            detail,
         });
-        unverified.push(format!(
-            "debug info unresolved in {side} (signatures 0/{}): {}",
-            coverage.functions,
-            unresolved
-                .iter()
-                .map(|w| w.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
+        for (side, causes, functions) in &unresolved_sides {
+            let remedy = if *side == "contract" {
+                "; re-extract the contract with debug symbols installed"
+            } else {
+                ""
+            };
+            unverified.push(format!(
+                "debug info unresolved in {side} (signatures 0/{functions}): {}{remedy}",
+                causes.join("; ")
+            ));
+        }
     }
 
     let severity_rank = |severity: &str| match severity {
@@ -2593,6 +2690,7 @@ pub fn compare_contracts_with_options(
         unverified,
         warnings,
         changes,
+        transient_notes: new.transient_notes.clone(),
     }
 }
 
@@ -3319,6 +3417,12 @@ fn verdict_qualifications(report: &VerifyReport) -> Vec<String> {
             sig.current.functions
         ));
     }
+    if sig.contract.signatures == 0 && sig.current.signatures > 0 {
+        qualifications.push(format!(
+            "signatures not compared: contract recorded none, new binary has {}/{}",
+            sig.current.signatures, sig.current.functions
+        ));
+    }
     let noexcept = &report.noexcept_coverage;
     let proven = &report.noexcept_proven_coverage;
     if !report.strict_noexcept
@@ -3615,6 +3719,7 @@ mod tests {
             aggregates: Vec::new(),
             public_types: Vec::new(),
             suppressed_types: Vec::new(),
+            transient_notes: Vec::new(),
         }
     }
 
@@ -4043,7 +4148,22 @@ symbols:
             severities(&report),
             vec![("suspicious", "signature_unverifiable")]
         );
+        // Contract recorded no signatures at all: per-symbol
+        // signature_available findings are suppressed (one fact,
+        // stated by the verdict qualification instead of a flood).
         let report = compare_contracts(&without, &with);
+        assert_eq!(severities(&report), Vec::<(&str, &str)>::new());
+        assert!(verdict_qualifications(&report)
+            .iter()
+            .any(|q| q.contains("signatures not compared: contract recorded none")));
+        // Contract recorded some signatures: a newly available one
+        // is still reported per symbol.
+        let old = contract(vec![csym_sig("f", sig("int", &[])), csym("g")]);
+        let new = contract(vec![
+            csym_sig("f", sig("int", &[])),
+            csym_sig("g", sig("int", &[])),
+        ]);
+        let report = compare_contracts(&old, &new);
         assert_eq!(
             severities(&report),
             vec![("compatible", "signature_available")]
