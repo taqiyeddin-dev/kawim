@@ -22,7 +22,7 @@ exclude = [
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-gimli = "0.32"
+gimli = "0.34"
 goblin = "0.9"
 pdb = "0.8"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
