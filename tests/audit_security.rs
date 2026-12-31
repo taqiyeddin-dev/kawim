@@ -41,6 +41,7 @@ fn sym(name: &str) -> ContractSymbol {
         size: 64,
         constants: Vec::new(),
         signature: None,
+        noexcept_proven: false,
     }
 }
 
