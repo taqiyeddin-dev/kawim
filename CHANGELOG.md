@@ -5,7 +5,7 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
-## 0.7.0 (unreleased)
+## 0.7.0 — 2026-12-31
 
 - **Default verdict changed (noexcept, quantified):** the
   default `verify` verdict now states exactly how many C++
