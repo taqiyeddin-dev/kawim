@@ -34,8 +34,8 @@ use crate::dwarf::merge_aggregate;
 use crate::dwarf::ExportRef;
 use crate::read_file_capped;
 use crate::signature::{
-    collapse_whitespace, Aggregate, AggregateBase, AggregateMember, Parameter, Quals, Reachability,
-    Signature, SignatureMap, TypeExpr,
+    collapse_whitespace, dedupe_exact_members, Aggregate, AggregateBase, AggregateMember,
+    Parameter, Quals, Reachability, Signature, SignatureMap, TypeExpr,
 };
 
 const MAX_MODULES: usize = 100_000;
@@ -1573,7 +1573,15 @@ impl TypeCtx<'_> {
                 .cmp(&b.offset)
                 .then(a.bit_offset.cmp(&b.bit_offset))
                 .then(a.name.cmp(&b.name))
+                .then(a.bit_size.cmp(&b.bit_size))
+                .then(a.ty.cmp(&b.ty))
+                .then(a.declared_type.cmp(&b.declared_type))
+                .then(a.access.cmp(&b.access))
+                .then(a.resolved.cmp(&b.resolved))
         });
+        // Exact-duplicate descriptions are one member; same-name
+        // alternatives differing in any field are kept.
+        dedupe_exact_members(&mut members);
         let virtual_functions = if vtable_incomplete || (has_vftable && vtable_slots.is_empty()) {
             None
         } else if vtable_slots.is_empty() {

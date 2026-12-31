@@ -18,7 +18,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::dwarf::{collect_signatures, DiscoveryOptions, ExportRef};
 use crate::signature::{
-    strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage, Reachability, Signature,
+    dedupe_exact_members, strip_restrict, Aggregate, Coverage, DebugInfoSummary, LayoutCoverage,
+    Reachability, Signature,
 };
 use crate::{analyze_bytes, read_file_capped, read_input_capped, sanitize_terminal};
 
@@ -261,6 +262,27 @@ pub fn extract(path: &Path, filter: Option<&str>) -> Result<Contract> {
     extract_with_options(path, filter, &ExtractOptions::default())
 }
 
+/// Witness-only small comparison constants by symbol name:
+/// magnitude <= 255 `cmp`/`test` immediates that contract
+/// constants deliberately exclude. Never serialized; the
+/// contract schema and verdicts do not see them.
+pub(crate) type SmallCompareConstants = BTreeMap<String, BTreeSet<i64>>;
+
+/// Extract a contract plus the witness-only small comparison
+/// constants for its symbols, in one parse. Only the Linux
+/// witness harness calls this; other platforms get the explicit
+/// unsupported-platform error before extraction.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn extract_for_witness(path: &Path) -> Result<(Contract, SmallCompareConstants)> {
+    let bytes = read_input_capped(path)?;
+    let basename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    build_contract_inner(&bytes, &basename, Some(path), &ExtractOptions::default())
+        .with_context(|| format!("cannot parse '{}'", path.display()))
+}
+
 /// Extract a contract with explicit debug-info options.
 pub fn extract_with_options(
     path: &Path,
@@ -337,6 +359,15 @@ fn build_contract(
     binary_path: Option<&Path>,
     options: &ExtractOptions,
 ) -> Result<Contract> {
+    Ok(build_contract_inner(bytes, source_file, binary_path, options)?.0)
+}
+
+fn build_contract_inner(
+    bytes: &[u8],
+    source_file: &str,
+    binary_path: Option<&Path>,
+    options: &ExtractOptions,
+) -> Result<(Contract, SmallCompareConstants)> {
     if options.pdb.is_some() && options.debug_info.is_some() {
         return Err(anyhow!(
             "--pdb and --debug-info cannot be used together: --pdb is for PE binaries, --debug-info for ELF/Mach-O"
@@ -472,6 +503,13 @@ fn build_contract(
                 ),
             }
         };
+    // Canonicalize member lists: debug info can describe one
+    // member twice exactly (union alternative in DWARF, e.g.
+    // glibc's __jmp_buf_tag); the written contract records it
+    // once. Same-name members that differ in any field are kept.
+    for aggregate in &mut aggregates {
+        dedupe_exact_members(&mut aggregate.members);
+    }
     // Allowlist: suppressed types leave the contract entirely;
     // public types gain the observable signal.
     let suppressed_matched: Vec<bool> = options
@@ -521,6 +559,15 @@ fn build_contract(
     let proven_noexcept = crate::noexcept::proven_noexcept_addresses(bytes);
     warnings.sort();
     warnings.dedup();
+    let mut small_compare: SmallCompareConstants = BTreeMap::new();
+    for entry in &entries {
+        if entry.symbol.kind == "function" && !entry.small_compare_constants.is_empty() {
+            small_compare
+                .entry(entry.symbol.name.clone())
+                .or_default()
+                .extend(entry.small_compare_constants.iter().copied());
+        }
+    }
     let symbols = entries
         .into_iter()
         .map(|entry| {
@@ -581,7 +628,7 @@ fn build_contract(
         transient_notes,
     };
     refresh_coverage(&mut contract);
-    Ok(contract)
+    Ok((contract, small_compare))
 }
 
 /// Signature coverage of a contract: exported function groups with a
@@ -983,18 +1030,15 @@ pub fn parse_contract(yaml: &str) -> Result<Contract> {
                     aggregate.name
                 ));
             }
-            {
-                let mut member_names: BTreeSet<&str> = BTreeSet::new();
-                for member in &aggregate.members {
-                    if !member.name.is_empty() && !member_names.insert(member.name.as_str()) {
-                        return Err(anyhow!(
-                            "malformed contract: aggregate '{}' has duplicate member '{}'",
-                            aggregate.name,
-                            member.name
-                        ));
-                    }
-                }
-            }
+            // Same-name members are not malformed: debug info
+            // describes union alternatives under one name at one
+            // offset (glibc's __jmp_buf_tag / __saved_mask), and
+            // contracts already written that way must stay
+            // readable. Exact duplicates normalize to one member;
+            // the member-count cap above is checked before this
+            // normalization, so hostile input cannot use
+            // duplicates to bypass it.
+            dedupe_exact_members(&mut aggregate.members);
             for member in &aggregate.members {
                 if member.name.len() > 65_536 || member.ty.len() > 65_536 {
                     return Err(anyhow!(
@@ -3098,56 +3142,153 @@ fn compare_one_aggregate(
         _ => {}
     }
 
-    // Members matched by name; renames paired by identical
-    // offset+type when the name sets differ.
-    let old_members: BTreeMap<&str, &crate::signature::AggregateMember> =
-        old.members.iter().map(|m| (m.name.as_str(), m)).collect();
-    let new_members: BTreeMap<&str, &crate::signature::AggregateMember> =
-        new.members.iter().map(|m| (m.name.as_str(), m)).collect();
-    let mut removed_members: Vec<&crate::signature::AggregateMember> = old
-        .members
-        .iter()
-        .filter(|m| !new_members.contains_key(m.name.as_str()))
-        .collect();
-    let mut added_members: Vec<&crate::signature::AggregateMember> = new
-        .members
-        .iter()
-        .filter(|m| !old_members.contains_key(m.name.as_str()))
-        .collect();
+    // Members matched as a multiset, never by name alone: debug
+    // info can carry same-name members (union alternatives at one
+    // offset, e.g. glibc's __jmp_buf_tag / __saved_mask), and a
+    // name-keyed map would silently drop all but one of them.
+    // Exact duplicates normalize away first, then pairing runs
+    // from the strongest identity to the weakest, pairing only
+    // keys unique on both sides so ambiguous matches stay
+    // unpaired (reported as removed/added, never guessed):
+    //   1. exact member identity,
+    //   2. name + offset + bitfield shape (type/access change),
+    //   3. name + type (offset move),
+    //   4. name alone, when unique on both sides (both changed).
+    // Unpaired members are removed/added; renames among them are
+    // paired by identical offset+type as before.
+    let mut old_members = old.members.clone();
+    dedupe_exact_members(&mut old_members);
+    let mut new_members = new.members.clone();
+    dedupe_exact_members(&mut new_members);
+    fn pair_by_key<K: Ord>(
+        old_pool: &mut Vec<usize>,
+        new_pool: &mut Vec<usize>,
+        pairs: &mut Vec<(usize, usize)>,
+        old_members: &[crate::signature::AggregateMember],
+        new_members: &[crate::signature::AggregateMember],
+        key: impl Fn(&crate::signature::AggregateMember) -> K,
+    ) {
+        let mut old_counts: BTreeMap<K, usize> = BTreeMap::new();
+        for &i in old_pool.iter() {
+            *old_counts.entry(key(&old_members[i])).or_insert(0) += 1;
+        }
+        let mut new_by_key: BTreeMap<K, Vec<usize>> = BTreeMap::new();
+        for &i in new_pool.iter() {
+            new_by_key.entry(key(&new_members[i])).or_default().push(i);
+        }
+        let mut paired_old: BTreeSet<usize> = BTreeSet::new();
+        let mut paired_new: BTreeSet<usize> = BTreeSet::new();
+        for &i in old_pool.iter() {
+            let k = key(&old_members[i]);
+            if old_counts.get(&k) == Some(&1) {
+                if let Some(candidates) = new_by_key.get(&k) {
+                    if candidates.len() == 1 {
+                        pairs.push((i, candidates[0]));
+                        paired_old.insert(i);
+                        paired_new.insert(candidates[0]);
+                    }
+                }
+            }
+        }
+        old_pool.retain(|i| !paired_old.contains(i));
+        new_pool.retain(|i| !paired_new.contains(i));
+    }
+    let mut old_pool: Vec<usize> = (0..old_members.len()).collect();
+    let mut new_pool: Vec<usize> = (0..new_members.len()).collect();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    pair_by_key(
+        &mut old_pool,
+        &mut new_pool,
+        &mut pairs,
+        &old_members,
+        &new_members,
+        |m| {
+            (
+                m.name.clone(),
+                m.ty.clone(),
+                m.declared_type.clone(),
+                m.resolved,
+                m.offset,
+                m.bit_offset,
+                m.bit_size,
+                m.access.clone(),
+            )
+        },
+    );
+    pair_by_key(
+        &mut old_pool,
+        &mut new_pool,
+        &mut pairs,
+        &old_members,
+        &new_members,
+        |m| (m.name.clone(), m.offset, m.bit_offset, m.bit_size),
+    );
+    pair_by_key(
+        &mut old_pool,
+        &mut new_pool,
+        &mut pairs,
+        &old_members,
+        &new_members,
+        |m| (m.name.clone(), m.ty.clone()),
+    );
+    pair_by_key(
+        &mut old_pool,
+        &mut new_pool,
+        &mut pairs,
+        &old_members,
+        &new_members,
+        |m| m.name.clone(),
+    );
+    pairs.sort_unstable();
+    let mut removed_members: Vec<&crate::signature::AggregateMember> =
+        old_pool.iter().map(|&i| &old_members[i]).collect();
+    let mut added_members: Vec<&crate::signature::AggregateMember> =
+        new_pool.iter().map(|&i| &new_members[i]).collect();
     // Rename pairing: unique offset+type match on both sides,
     // grouped by key so pairing is linear (audit item 15).
+    // Positions, not names, identify the paired entries:
+    // same-name members must not remove each other here.
     let member_key =
         |m: &crate::signature::AggregateMember| (m.offset, m.bit_offset, m.bit_size, m.ty.clone());
-    let mut added_by_key: BTreeMap<_, Vec<&crate::signature::AggregateMember>> = BTreeMap::new();
-    for m in &added_members {
-        added_by_key.entry(member_key(m)).or_default().push(m);
+    let mut added_by_key: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (pos, m) in added_members.iter().enumerate() {
+        added_by_key.entry(member_key(m)).or_default().push(pos);
     }
     let mut removed_key_counts: BTreeMap<_, usize> = BTreeMap::new();
     for m in &removed_members {
         *removed_key_counts.entry(member_key(m)).or_insert(0) += 1;
     }
-    let mut renamed_old: BTreeSet<&str> = BTreeSet::new();
-    let mut renamed_new: BTreeSet<&str> = BTreeSet::new();
-    for old_m in &removed_members {
+    let mut renamed_old: BTreeSet<usize> = BTreeSet::new();
+    let mut renamed_new: BTreeSet<usize> = BTreeSet::new();
+    for (pos, old_m) in removed_members.iter().enumerate() {
         let key = member_key(old_m);
         let candidates = added_by_key.get(&key).cloned().unwrap_or_default();
         if candidates.len() == 1 && removed_key_counts.get(&key) == Some(&1) {
-            renamed_old.insert(old_m.name.as_str());
-            renamed_new.insert(candidates[0].name.as_str());
+            renamed_old.insert(pos);
+            renamed_new.insert(candidates[0]);
             compatible.push(format!(
                 "member renamed: {} -> {} (same offset/type)",
-                old_m.name, candidates[0].name
+                old_m.name, added_members[candidates[0]].name
             ));
         }
     }
-    removed_members.retain(|m| !renamed_old.contains(m.name.as_str()));
-    added_members.retain(|m| !renamed_new.contains(m.name.as_str()));
+    removed_members = removed_members
+        .into_iter()
+        .enumerate()
+        .filter(|(pos, _)| !renamed_old.contains(pos))
+        .map(|(_, m)| m)
+        .collect();
+    added_members = added_members
+        .into_iter()
+        .enumerate()
+        .filter(|(pos, _)| !renamed_new.contains(pos))
+        .map(|(_, m)| m)
+        .collect();
 
     let mut existing_moved = false;
-    for old_m in &old.members {
-        let Some(new_m) = new_members.get(old_m.name.as_str()) else {
-            continue;
-        };
+    for (old_idx, new_idx) in &pairs {
+        let old_m = &old_members[*old_idx];
+        let new_m = &new_members[*new_idx];
         if old_m.offset != new_m.offset
             || old_m.bit_offset != new_m.bit_offset
             || old_m.bit_size != new_m.bit_size

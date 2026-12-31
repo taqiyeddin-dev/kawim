@@ -6,7 +6,7 @@
 //! explicit `resolved` flag per type. Verify never infers resolution
 //! from the string: see `docs/design-dwarf-pdb-signatures.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +108,47 @@ pub struct AggregateMember {
     pub bit_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+}
+
+/// Remove exact-duplicate members, keeping the first occurrence.
+///
+/// Real debug info can describe one member twice (glibc's
+/// `__jmp_buf_tag` carries `__saved_mask` twice at the same
+/// offset, as a union alternative in DWARF). Exact duplicates --
+/// same name, type, declared type, resolved flag, offset, bit
+/// offset/size and access -- are one member, not two: extraction
+/// normalizes them away so the written contract is canonical, and
+/// contract loading normalizes them away so contracts already
+/// written with the duplicate stay readable. Same-name members
+/// that differ in any field (union alternatives at one offset,
+/// or members at different offsets) are kept: they are distinct
+/// layout facts and the layout diff matches them as a multiset.
+pub(crate) fn dedupe_exact_members(members: &mut Vec<AggregateMember>) {
+    // (name, type, declared type, resolved, offset, bit offset,
+    // bit size, access): the full member identity.
+    type MemberIdentity = (
+        String,
+        String,
+        String,
+        bool,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<String>,
+    );
+    let mut seen: BTreeSet<MemberIdentity> = BTreeSet::new();
+    members.retain(|m| {
+        seen.insert((
+            m.name.clone(),
+            m.ty.clone(),
+            m.declared_type.clone(),
+            m.resolved,
+            m.offset,
+            m.bit_offset,
+            m.bit_size,
+            m.access.clone(),
+        ))
+    });
 }
 
 /// How strongly an exported signature reaches an aggregate
@@ -227,11 +268,24 @@ impl Aggregate {
                 base.name, base.offset, base.virtual_base, base.vbase_vtable_offset
             ));
         }
-        for member in &self.members {
-            out.push_str(&format!(
-                "M{:?}:{:?}:{:?}:{};",
-                member.offset, member.bit_offset, member.bit_size, member.ty
-            ));
+        // Member entries are sorted so the fingerprint depends
+        // on the layout multiset, not on member order; exact
+        // duplicate descriptions are removed first (same-name
+        // union alternatives with different types both count).
+        let mut members = self.members.clone();
+        dedupe_exact_members(&mut members);
+        let mut member_entries: Vec<String> = members
+            .iter()
+            .map(|member| {
+                format!(
+                    "M{:?}:{:?}:{:?}:{};",
+                    member.offset, member.bit_offset, member.bit_size, member.ty
+                )
+            })
+            .collect();
+        member_entries.sort();
+        for entry in member_entries {
+            out.push_str(&entry);
         }
         out.push_str(&format!("V{:?}", self.virtual_functions));
         out
@@ -619,6 +673,31 @@ mod tests {
             },
             Box::new(inner),
         )
+    }
+
+    #[test]
+    fn dedupe_exact_members_keeps_same_name_alternatives() {
+        let member = |ty: &str, offset: u64| AggregateMember {
+            name: "__saved_mask".to_string(),
+            ty: ty.to_string(),
+            declared_type: ty.to_string(),
+            resolved: true,
+            offset: Some(offset),
+            bit_offset: None,
+            bit_size: None,
+            access: None,
+        };
+        let mut members = vec![
+            member("__sigset_t", 72),
+            member("__sigset_t", 72),
+            member("unsigned long[16]", 72),
+            member("__sigset_t", 80),
+        ];
+        dedupe_exact_members(&mut members);
+        assert_eq!(members.len(), 3, "{members:?}");
+        assert_eq!(members[0].ty, "__sigset_t");
+        assert_eq!(members[1].ty, "unsigned long[16]");
+        assert_eq!(members[2].offset, Some(80));
     }
 
     #[test]

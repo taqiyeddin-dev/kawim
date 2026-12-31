@@ -442,3 +442,35 @@ int hang_fn(int x) {{
     std::thread::sleep(std::time::Duration::from_millis(2800));
     assert!(!marker.exists(), "grandchild survived timeout kill");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn witness_finds_small_compare_constant_42() {
+    // Behavior differs only at x == 42. 42 is below the contract
+    // constants magnitude floor (<= 255 excluded as noise), so the
+    // witness corpus must learn it from the comparison immediate
+    // itself, without changing contract constants.
+    let dir = fresh_dir("small42");
+    let old = build(
+        &dir,
+        "gold",
+        "int gate42(int x) { return x == 42 ? 1 : 0; }\n",
+    );
+    let new = build(&dir, "gnew", "int gate42(int x) { (void)x; return 0; }\n");
+    let (code, text) = witness(&old, &new, &["--symbol", "gate42"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("breaking, proven"), "{text}");
+    assert!(text.contains("42"), "witness input 42: {text}");
+    // The contract itself must not gain the small constant.
+    let contract = kawim::extract(&old, None).unwrap();
+    let sym = contract
+        .symbols
+        .iter()
+        .find(|s| s.name == "gate42")
+        .unwrap();
+    assert!(
+        !sym.constants.iter().any(|c| c.0 == 42),
+        "small compare constant leaked into contract: {:?}",
+        sym.constants
+    );
+}

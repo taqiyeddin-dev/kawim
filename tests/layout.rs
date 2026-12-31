@@ -505,3 +505,167 @@ fn schema_v3_contract_verifies_disclosed_and_strict_rejects() {
     .unwrap_err();
     assert!(format!("{err:#}").contains("re-extract"), "{err:#}");
 }
+
+// Same-name members: real debug info (glibc's __jmp_buf_tag) can
+// describe one member twice, or as union alternatives sharing a
+// name and offset. A contract the extractor wrote must be readable
+// by the verifier, and identical layouts must diff clean while a
+// real change to such a member is still detected.
+fn contract_with_members(members: &str) -> kawim::Contract {
+    let yaml = format!(
+        "schema_version: 4\ntool: kawim\ntool_version: '1'\n\
+         source: {{file: x.so, format: ELF}}\nsymbols: []\naggregates:\n  \
+         - name: struct __jmp_buf_tag\n    kind: struct\n    size: 200\n    \
+         reachability: by_value\n    resolved: true\n    members:\n{members}"
+    );
+    parse_contract(&yaml).unwrap()
+}
+
+#[test]
+fn exact_duplicate_member_contract_loads_and_diffs_clean() {
+    let dup = contract_with_members(
+        "      - {name: __mask_was_saved, type: int, declared_type: int, resolved: true, offset: 64}\n      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n",
+    );
+    // Exact duplicates normalize to one member on load, so a
+    // contract already written with the duplicate verifies against
+    // a freshly extracted (deduplicated) one with no layout change.
+    let agg = aggregate(&dup, "struct __jmp_buf_tag");
+    assert_eq!(
+        agg.members
+            .iter()
+            .filter(|m| m.name == "__saved_mask")
+            .count(),
+        1,
+        "{:?}",
+        agg.members
+    );
+    let single = contract_with_members(
+        "      - {name: __mask_was_saved, type: int, declared_type: int, resolved: true, offset: 64}\n      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n",
+    );
+    for (old, new) in [(&dup, &dup), (&dup, &single), (&single, &dup)] {
+        let report = compare_contracts(old, new);
+        assert_eq!(
+            layout_changes(&report),
+            Vec::<(&str, &str, &str)>::new(),
+            "{:?}",
+            report.changes
+        );
+    }
+}
+
+#[test]
+fn same_name_union_alternatives_load_diff_clean_and_detect_change() {
+    let members = "      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n      - {name: __saved_mask, type: 'unsigned long[16]', declared_type: 'unsigned long[16]', resolved: true, offset: 72}\n";
+    let old = contract_with_members(members);
+    let same = contract_with_members(members);
+    let report = compare_contracts(&old, &same);
+    assert_eq!(
+        layout_changes(&report),
+        Vec::<(&str, &str, &str)>::new(),
+        "{:?}",
+        report.changes
+    );
+    // Removing one alternative is a real layout change.
+    let removed = contract_with_members(
+        "      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n",
+    );
+    let report = compare_contracts(&old, &removed);
+    assert!(
+        layout_changes(&report)
+            .iter()
+            .any(|(sev, _, _)| *sev == "breaking"),
+        "alternative removal not breaking: {:?}",
+        report.changes
+    );
+    // Retyping one alternative is a real layout change.
+    let retyped = contract_with_members(
+        "      - {name: __saved_mask, type: __sigset_t, declared_type: __sigset_t, resolved: true, offset: 72}\n      - {name: __saved_mask, type: 'unsigned int[32]', declared_type: 'unsigned int[32]', resolved: true, offset: 72}\n",
+    );
+    let report = compare_contracts(&old, &retyped);
+    assert!(
+        layout_changes(&report)
+            .iter()
+            .any(|(sev, _, _)| *sev == "breaking"),
+        "alternative retype not breaking: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn same_name_members_at_different_offsets_load_and_detect_move() {
+    let old = contract_with_members(
+        "      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 4}\n",
+    );
+    let same = contract_with_members(
+        "      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 4}\n",
+    );
+    let report = compare_contracts(&old, &same);
+    assert_eq!(
+        layout_changes(&report),
+        Vec::<(&str, &str, &str)>::new(),
+        "{:?}",
+        report.changes
+    );
+    let moved = contract_with_members(
+        "      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 8}\n",
+    );
+    let report = compare_contracts(&old, &moved);
+    assert!(
+        layout_changes(&report)
+            .iter()
+            .any(|(sev, _, _)| *sev == "breaking"),
+        "same-name member move not breaking: {:?}",
+        report.changes
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extracted_anonymous_union_members_are_canonical_and_round_trip() {
+    // Extractor side: an anonymous union flattens to same-offset
+    // members; the written contract must parse back and diff clean
+    // against itself. (Same-name members cannot be expressed in C
+    // source, so exact-duplicate dedupe is unit-tested in
+    // signature.rs and contract-level above.)
+    let dir = std::env::temp_dir().join(format!("kawim-layout-union-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("u.c");
+    std::fs::write(
+        &src,
+        "struct S { long head; union { long as_long; double as_double; }; int tail; };\n\
+         long use_s(struct S s) { return s.head + s.as_long + s.tail; }\n",
+    )
+    .unwrap();
+    let so = dir.join("libu.so");
+    let status = std::process::Command::new("gcc")
+        .args(["-g", "-O0", "-fPIC", "-shared", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let contract = extract(&so, None).unwrap();
+    let agg = aggregate(&contract, "struct S");
+    let as_long = agg.members.iter().find(|m| m.name == "as_long").unwrap();
+    let as_double = agg.members.iter().find(|m| m.name == "as_double").unwrap();
+    assert_eq!(as_long.offset, as_double.offset);
+    // No exact-duplicate members in the extracted contract.
+    let mut seen = std::collections::BTreeSet::new();
+    for m in &agg.members {
+        assert!(
+            seen.insert((&m.name, &m.ty, m.offset, m.bit_offset, m.bit_size)),
+            "duplicate member in extracted contract: {m:?}"
+        );
+    }
+    let parsed = parse_contract(&contract.to_yaml().unwrap()).unwrap();
+    assert_eq!(parsed, contract);
+    let report = compare_contracts(&contract, &parsed);
+    assert_eq!(
+        layout_changes(&report),
+        Vec::<(&str, &str, &str)>::new(),
+        "{:?}",
+        report.changes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -307,6 +307,13 @@ pub(crate) struct Entry {
     /// Immediate constants from x86/x86-64 disassembly of the function
     /// body; empty for non-x86, non-function, or unmappable symbols.
     pub constants: Vec<u64>,
+    /// Small (magnitude <= 255) immediates from `cmp`/`test`
+    /// instructions, for the witness input corpus only. Contract
+    /// constants exclude these as noise, but behavior can hinge
+    /// on exactly such a value (`cmp eax, 42`); witness learns it
+    /// here without the contract schema or verdicts changing.
+    /// Empty for non-x86, non-function, or unmappable symbols.
+    pub small_compare_constants: Vec<i64>,
     /// Constants scan hit a cap (scan bytes or kept-count): the
     /// recorded set may be incomplete and must warn, never evict
     /// silently (audit item 9).
@@ -359,7 +366,9 @@ pub(crate) fn analyze_bytes(
         _ => return Err(anyhow!("unsupported binary format")),
     };
     entries.sort_by(|a, b| {
-        symbol_order(&a.symbol, &b.symbol).then_with(|| a.constants.cmp(&b.constants))
+        symbol_order(&a.symbol, &b.symbol)
+            .then_with(|| a.constants.cmp(&b.constants))
+            .then_with(|| a.small_compare_constants.cmp(&b.small_compare_constants))
     });
     entries.dedup_by(|a, b| a.symbol == b.symbol);
     // Constants caps and architecture coverage are first-class
@@ -430,10 +439,15 @@ const UNKNOWN_SIZE_SCAN_CAP: usize = 512;
 /// `lea` stays excluded — that is a layout address). Decoding stops at
 /// the first invalid instruction; when `stop_at_ret` is set (unknown
 /// function size), it also stops after the first `ret`/`int3`.
-fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>, bool) {
+/// Maximum small comparison constants kept per symbol for the
+/// witness corpus (deterministic: smallest magnitudes first).
+const MAX_SMALL_COMPARE_CONSTANTS: usize = 64;
+
+fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>, bool, Vec<i64>) {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
     let mut decoder = Decoder::new(bitness, code, DecoderOptions::NONE);
     let mut found = BTreeSet::new();
+    let mut small_compare = BTreeSet::new();
     while decoder.can_decode() {
         let instr = decoder.decode();
         if instr.is_invalid() {
@@ -469,6 +483,16 @@ fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>,
                     if !all_ones && value > 255 && !(-255..0).contains(&signed) {
                         found.insert(value);
                     }
+                    // Witness-only: a small comparison immediate is
+                    // noise for contract diffing but can be the
+                    // exact value behavior hinges on. Only cmp/test
+                    // count -- a small mov/add immediate is usually
+                    // a count or offset, not a branch threshold.
+                    if matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+                        && (-255..=255).contains(&signed)
+                    {
+                        small_compare.insert(signed);
+                    }
                 }
                 _ => {}
             }
@@ -478,7 +502,17 @@ fn extract_constants(code: &[u8], bitness: u32, stop_at_ret: bool) -> (Vec<u64>,
         }
     }
     let truncated = found.len() > MAX_CONSTANTS;
-    (found.into_iter().take(MAX_CONSTANTS).collect(), truncated)
+    // Cap by magnitude so the values nearest zero -- the likeliest
+    // branch thresholds -- survive; ascending order on return.
+    let mut small: Vec<i64> = small_compare.into_iter().collect();
+    small.sort_by_key(|v| (v.unsigned_abs(), *v));
+    small.truncate(MAX_SMALL_COMPARE_CONSTANTS);
+    small.sort_unstable();
+    (
+        found.into_iter().take(MAX_CONSTANTS).collect(),
+        truncated,
+        small,
+    )
 }
 
 /// Slice `bytes[offset..offset+len]` with all arithmetic checked.
@@ -583,7 +617,7 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> (Vec<Entry>, Vec<Str
         // Constants: only for x86/x86-64 functions with a recorded
         // size, mapped through PT_LOAD segments (st_value is a virtual
         // address, not a file offset).
-        let (constants, constants_truncated) = match bitness {
+        let (constants, constants_truncated, small_compare_constants) = match bitness {
             Some(bitness) if (kind == "function" || kind == "ifunc") && sym.st_size > 0 => {
                 let code = elf
                     .program_headers
@@ -603,13 +637,17 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> (Vec<Entry>, Vec<Str
                     });
                 match code {
                     Some(code) => {
-                        let (constants, capped) = extract_constants(code, bitness, false);
-                        (constants, capped || sym.st_size > MAX_SCAN_BYTES as u64)
+                        let (constants, capped, small) = extract_constants(code, bitness, false);
+                        (
+                            constants,
+                            capped || sym.st_size > MAX_SCAN_BYTES as u64,
+                            small,
+                        )
                     }
-                    None => (Vec::new(), true),
+                    None => (Vec::new(), true, Vec::new()),
                 }
             }
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), false, Vec::new()),
         };
         out.push(Entry {
             symbol: Symbol {
@@ -625,6 +663,7 @@ fn elf_exports(bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> (Vec<Entry>, Vec<Str
             },
             detected_arch: detected_arch.clone(),
             constants,
+            small_compare_constants,
             constants_truncated,
             match_addresses: vec![sym.st_value],
             forwarded: false,
@@ -706,10 +745,10 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> (Vec<Entry>, Vec<String>
             // (their "code" is a forwarder string), and only when the
             // RVA lands in an executable section (data exports would
             // otherwise decode as garbage constants).
-            let (constants, constants_truncated) = match bitness {
+            let (constants, constants_truncated, small_compare_constants) = match bitness {
                 Some(bitness) if !forwarded => {
                     if !executable {
-                        (Vec::new(), false)
+                        (Vec::new(), false, Vec::new())
                     } else {
                         let next = rvas.iter().copied().find(|&other| other > rva);
                         let mut cap = UNKNOWN_SIZE_SCAN_CAP as u64;
@@ -738,18 +777,18 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> (Vec<Entry>, Vec<String>
                                 .unwrap_or(export.size as u64 > UNKNOWN_SIZE_SCAN_CAP as u64);
                         match code {
                             Some(code) => {
-                                let (constants, capped) = extract_constants(
+                                let (constants, capped, small) = extract_constants(
                                     &code[..code.len().min(cap as usize)],
                                     bitness,
                                     true,
                                 );
-                                (constants, capped || scan_capped)
+                                (constants, capped || scan_capped, small)
                             }
-                            None => (Vec::new(), true),
+                            None => (Vec::new(), true, Vec::new()),
                         }
                     }
                 }
-                _ => (Vec::new(), false),
+                _ => (Vec::new(), false, Vec::new()),
             };
             Some(Entry {
                 symbol: Symbol {
@@ -767,6 +806,7 @@ fn pe_exports(bytes: &[u8], pe: &goblin::pe::PE<'_>) -> (Vec<Entry>, Vec<String>
                 },
                 detected_arch: detected_arch.clone(),
                 constants,
+                small_compare_constants,
                 constants_truncated,
                 match_addresses: vec![rva],
                 forwarded,
@@ -809,7 +849,7 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>, Option<String>)>
             .into_iter()
             .filter(|e| !e.name.is_empty())
             .map(|e| {
-                let (constants, constants_truncated) = match bitness {
+                let (constants, constants_truncated, small_compare_constants) = match bitness {
                     // Only regular exports point at code in this file;
                     // re-exports/stubs/thread-locals do not.
                     Some(bitness)
@@ -851,13 +891,14 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>, Option<String>)>
                                 .unwrap_or(e.size as u64 > UNKNOWN_SIZE_SCAN_CAP as u64);
                         match code {
                             Some(code) => {
-                                let (constants, capped) = extract_constants(code, bitness, true);
-                                (constants, capped || scan_capped)
+                                let (constants, capped, small) =
+                                    extract_constants(code, bitness, true);
+                                (constants, capped || scan_capped, small)
                             }
-                            None => (Vec::new(), true),
+                            None => (Vec::new(), true, Vec::new()),
                         }
                     }
-                    _ => (Vec::new(), false),
+                    _ => (Vec::new(), false, Vec::new()),
                 };
                 Entry {
                     symbol: Symbol {
@@ -873,6 +914,7 @@ fn mach_exports(mach: &Mach<'_>) -> Result<(String, Vec<Entry>, Option<String>)>
                     },
                     detected_arch: detected_arch.clone(),
                     constants,
+                    small_compare_constants,
                     constants_truncated,
                     forwarded: false,
                     match_addresses: {
@@ -991,6 +1033,25 @@ mod tests {
         code.push(0xc3);
         assert_eq!(extract_constants(&code, 64, false).0.len(), MAX_CONSTANTS);
         assert!(extract_constants(&code, 64, false).1);
+    }
+
+    #[test]
+    fn small_compare_constants_are_witness_only() {
+        // cmp eax, 42 ; test eax, 32 ; cmp eax, -42 ;
+        // mov ecx, 42 ; cmp eax, 1000 ; ret
+        let code = [
+            0x83, 0xf8, 42, // cmp eax, 42
+            0xa9, 32, 0, 0, 0, // test eax, 32
+            0x83, 0xf8, 0xd6, // cmp eax, -42
+            0xb9, 42, 0, 0, 0, // mov ecx, 42 (not a comparison)
+            0x3d, 0xe8, 0x03, 0, 0, // cmp eax, 1000
+            0xc3,
+        ];
+        let (constants, _, small) = extract_constants(&code, 64, false);
+        assert_eq!(small, vec![-42, 32, 42]);
+        // Contract constants keep the magnitude floor: 42 is not
+        // recorded there, 1000 is.
+        assert_eq!(constants, vec![1000]);
     }
 
     #[test]

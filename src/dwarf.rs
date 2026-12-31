@@ -3169,13 +3169,31 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        // The same member arrives once per same-name DIE merged
+        // above; descriptions can differ in declared type/access
+        // spelling, so dedup is by layout identity (name, offset,
+        // bitfield shape, canonical type). Same-name members that
+        // differ in type or bitfield shape are union alternatives
+        // and are all kept. The sort keys past the identity make
+        // the surviving description deterministic.
         members.sort_by(|a, b| {
             a.name
                 .cmp(&b.name)
                 .then(a.offset.cmp(&b.offset))
+                .then(a.bit_offset.cmp(&b.bit_offset))
+                .then(a.bit_size.cmp(&b.bit_size))
                 .then(a.ty.cmp(&b.ty))
+                .then(a.declared_type.cmp(&b.declared_type))
+                .then(a.access.cmp(&b.access))
+                .then(a.resolved.cmp(&b.resolved))
         });
-        members.dedup_by(|a, b| a.name == b.name && a.offset == b.offset && a.ty == b.ty);
+        members.dedup_by(|a, b| {
+            a.name == b.name
+                && a.offset == b.offset
+                && a.bit_offset == b.bit_offset
+                && a.bit_size == b.bit_size
+                && a.ty == b.ty
+        });
         bases.sort_by(|a, b| a.name.cmp(&b.name).then(a.offset.cmp(&b.offset)));
         bases.dedup();
         if kind == "union" {
