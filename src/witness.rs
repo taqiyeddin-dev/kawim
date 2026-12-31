@@ -452,9 +452,9 @@ pub fn witness(old: &Path, new: &Path, options: &WitnessOptions) -> Result<Witne
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (old, new, options);
-        return Err(anyhow!(
+        Err(anyhow!(
             "kawim witness is not supported on this platform yet: the child harness is implemented and tested on Linux only, and no unsafe fallback is offered"
-        ));
+        ))
     }
     #[cfg(target_os = "linux")]
     linux::run(old, new, options)
