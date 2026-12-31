@@ -347,6 +347,14 @@ fn int_corpus(constants: &BTreeSet<u64>, seed: &mut u64) -> Vec<i64> {
 }
 
 #[cfg(target_os = "linux")]
+fn next_rand(seed: &mut u64) -> u64 {
+    *seed ^= *seed >> 12;
+    *seed ^= *seed << 25;
+    *seed ^= *seed >> 27;
+    seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+#[cfg(target_os = "linux")]
 fn float_corpus() -> Vec<f64> {
     vec![
         0.0,
@@ -405,6 +413,33 @@ fn build_inputs(
             if !inputs.contains(&input) {
                 inputs.push(input);
             }
+        }
+    }
+    // Fill remaining budget with seeded random combinations so a
+    // larger --budget always tries more inputs, not just a longer
+    // fixed corpus.
+    let mut guard = 0usize;
+    while inputs.len() < budget && guard < budget.saturating_mul(16).max(64) {
+        guard += 1;
+        let input: Vec<Arg> = params
+            .iter()
+            .map(|t| match t {
+                Ty::Double => {
+                    let bits = next_rand(&mut rng);
+                    Arg::Float(f64::from_bits(bits))
+                }
+                Ty::Pointer => Arg::Ptr(match next_rand(&mut rng) % 5 {
+                    0 => "null",
+                    1 => "zero",
+                    2 => "pattern",
+                    3 => "string",
+                    _ => "longstring",
+                }),
+                _ => Arg::Int(next_rand(&mut rng) as i64),
+            })
+            .collect();
+        if !inputs.contains(&input) {
+            inputs.push(input);
         }
     }
     inputs.truncate(budget);
@@ -2031,6 +2066,23 @@ mod linux {
             assert_eq!(classify("double").unwrap(), Ty::Double);
             assert_eq!(classify("float *").unwrap(), Ty::Pointer);
             assert_eq!(classify("const char *").unwrap(), Ty::Pointer);
+        }
+
+        #[test]
+        fn budget_fills_beyond_fixed_corpus() {
+            let params = [Ty::Int];
+            let constants = BTreeSet::new();
+            for budget in [1usize, 5, 64, 500] {
+                let inputs = build_inputs(&params, &constants, 42, budget);
+                assert_eq!(inputs.len(), budget, "budget {budget}");
+            }
+            // Deterministic: same seed, same inputs.
+            let a = build_inputs(&params, &constants, 42, 500);
+            let b = build_inputs(&params, &constants, 42, 500);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x[0].display(), y[0].display());
+            }
         }
 
         #[test]

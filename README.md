@@ -81,15 +81,15 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 It is a comparison tool for the public interface of a binary you already
 have the right to use.
 
-## Status: v0.6.4
+## Status: v0.6.5
 
-v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
+v0.6.5 makes `witness --budget` fill the remaining budget with seeded random input combinations after the fixed corpus, so a larger budget always tries more inputs. v0.6.4 adds behavioral witnesses (`kawim witness`, Linux only) and noexcept provenance from unwind/LSDA evidence (ELF only): a callsite action that terminates on escape proves a function non-throwing, disappearance of that evidence is suspicious, and absence remains unverified — leaf noexcept functions leave no trace and stay undetectable. v0.6.3 fixes verdict honesty: total signature loss or an unresolved debug link now reports UNVERIFIED with exit 2 instead of a clean OK, and unrecorded noexcept qualifies the verdict. v0.6.2 is a security-audit corrective release (bounded input reads, terminal-escape sanitization, YAML nesting limit, DWARF decompression budget, maintained YAML dependency); no classification verdict changes. v0.6.1 adds `lea` displacement constants. v0.6.0 (reachability-tier layout classification, loud extraction
 caps, const-direction classification, library-identity comparison,
 audit fixes, schema v4) is published on crates.io
 (`cargo install kawim`). v0.5.1 was a documentation-status
 corrective release; its GitHub Release has only source archives
 (see Installation). v0.5.0 and earlier are published with full
-platform archives. Known gaps remain open in v0.6.4: noexcept is proven only
+platform archives. Known gaps remain open in v0.6.5: noexcept is proven only
 where unwind evidence exists (leaf functions are ambiguous),
 witnesses run on Linux only, and immediate constants are
 x86/x86-64 only — ARM64 constants are designed, not implemented.

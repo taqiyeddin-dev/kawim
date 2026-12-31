@@ -5,6 +5,13 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.6.5 — 2026-12-31
+
+- `witness --budget` now fills the remaining budget with seeded
+  random input combinations after the fixed corpus, so a larger
+  budget always tries more inputs instead of stopping at the
+  corpus size.
+
 ## 0.6.4 — 2026-12-31
 
 - **noexcept provenance** (ELF only): unwind/LSDA evidence that
