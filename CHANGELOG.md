@@ -5,6 +5,27 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.8.1 — 2026-12-31
+
+- **Contract readability fix:** aggregates whose debug info carries
+  same-name members — union alternatives at the same offset, as in
+  glibc's `__jmp_buf_tag` with two `__saved_mask` members — are now
+  accepted and normalized instead of rejected as malformed.
+  Extraction merges members that are exact duplicates (name,
+  offset, type, bitfield shape); verification accepts same-name
+  alternatives and normalizes contracts already written by earlier
+  versions on load, so an extracted contract is always readable by
+  `verify`. Layout diffing matches members by full identity, and
+  removing, retyping, or moving a same-name member is still
+  breaking. No contract schema change.
+- **Witness small comparison constants:** `kawim witness` now also
+  tries small immediates (magnitude at most 255) that appear in
+  `cmp`/`test` instructions, plus and minus one, so behavior gated
+  on a small threshold such as `x == 42` is reachable by the input
+  corpus. Contract constants keep their magnitude floor; contracts
+  and verdict semantics are unchanged. Thresholds formed by
+  `sub`/`add` arithmetic are not learned.
+
 ## 0.8.0 — 2026-12-31
 
 - **Separate debug file discovery (verdict change):** stripped ELF

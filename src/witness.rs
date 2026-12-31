@@ -27,7 +27,9 @@ use anyhow::{anyhow, Result};
 use serde::Serialize;
 
 #[cfg(target_os = "linux")]
-use crate::contract::{compare_contracts, extract, ContractSymbol};
+use crate::contract::{
+    compare_contracts, extract_for_witness, ContractSymbol, SmallCompareConstants,
+};
 
 /// Options for a witness run.
 #[derive(Debug, Clone)]
@@ -304,7 +306,11 @@ impl Arg {
 }
 
 #[cfg(target_os = "linux")]
-fn int_corpus(constants: &BTreeSet<u64>, seed: &mut u64) -> Vec<i64> {
+fn int_corpus(
+    constants: &BTreeSet<u64>,
+    small_compare: &BTreeSet<i64>,
+    seed: &mut u64,
+) -> Vec<i64> {
     let mut values: Vec<i64> = vec![
         0,
         1,
@@ -328,6 +334,21 @@ fn int_corpus(constants: &BTreeSet<u64>, seed: &mut u64) -> Vec<i64> {
         i32::MAX as i64,
         i32::MIN as i64,
     ];
+    // Small comparison immediates (cmp/test, magnitude <= 255)
+    // come before the large contract constants: behavior at
+    // exactly such a value (x == 42) is invisible to the contract
+    // corpus, whose magnitude floor excludes it as noise. Capped
+    // by magnitude, deterministic; each value is tried with its
+    // neighbours, like contract constants. The overall budget
+    // truncation in build_inputs still bounds inputs tried.
+    let mut small: Vec<i64> = small_compare.iter().copied().collect();
+    small.sort_by_key(|v| (v.unsigned_abs(), *v));
+    small.truncate(64);
+    for v in small {
+        for delta in [-1i64, 0, 1] {
+            values.push(v.wrapping_add(delta));
+        }
+    }
     for c in constants {
         for delta in [-1i64, 0, 1] {
             values.push((*c as i64).wrapping_add(delta));
@@ -378,6 +399,7 @@ fn float_corpus() -> Vec<f64> {
 fn build_inputs(
     params: &[Ty],
     constants: &BTreeSet<u64>,
+    small_compare: &BTreeSet<i64>,
     seed: u64,
     budget: usize,
 ) -> Vec<Vec<Arg>> {
@@ -393,7 +415,7 @@ fn build_inputs(
     let mut rng = seed.max(1);
     for (i, ty) in params.iter().enumerate() {
         let variants: Vec<Arg> = match ty {
-            Ty::Int => int_corpus(constants, &mut rng)
+            Ty::Int => int_corpus(constants, small_compare, &mut rng)
                 .into_iter()
                 .map(Arg::Int)
                 .collect(),
@@ -766,8 +788,8 @@ mod linux {
                 crate::sanitize_terminal(&new.display().to_string())
             )
         })?;
-        let old_contract = extract(&old_abs, None)?;
-        let new_contract = extract(&new_abs, None)?;
+        let (old_contract, old_small) = extract_for_witness(&old_abs)?;
+        let (new_contract, new_small) = extract_for_witness(&new_abs)?;
         let static_report = compare_contracts(&old_contract, &new_contract);
         let (names, selection) = select_symbols(
             &old_contract.symbols,
@@ -787,6 +809,8 @@ mod linux {
                 name,
                 &old_contract.symbols,
                 &new_contract.symbols,
+                &old_small,
+                &new_small,
                 options,
                 &mut old_harness,
                 &mut new_harness,
@@ -808,6 +832,7 @@ mod linux {
         }
         let mut limitations = vec![
             "single calls only; stateful/ordering breaks are not witnessed".to_string(),
+            "input corpus: fixed boundaries, small cmp/test immediates (magnitude <= 255) with neighbours, contract constants with neighbours, seeded random tail; --budget truncates the corpus, and thresholds formed by other instructions (sub/add) are not learned".to_string(),
             "no witness within budget is coverage, not proof of compatibility".to_string(),
             "symmetric repeat-call nondeterminism check does not catch slow-varying (time-like) functions".to_string(),
             "side effects beyond return value, out-buffers and errno-on-error are not compared".to_string(),
@@ -946,10 +971,13 @@ mod linux {
         syms.iter().find(|s| s.name == name && s.kind == "function")
     }
 
+    #[allow(clippy::too_many_arguments)] // old/new symbols + small-compare maps
     fn witness_symbol(
         name: &str,
         old_syms: &[ContractSymbol],
         new_syms: &[ContractSymbol],
+        old_small: &SmallCompareConstants,
+        new_small: &SmallCompareConstants,
         options: &WitnessOptions,
         old_harness: &mut Harness,
         new_harness: &mut Harness,
@@ -959,6 +987,8 @@ mod linux {
             name,
             old_syms,
             new_syms,
+            old_small,
+            new_small,
             options,
             old_harness,
             new_harness,
@@ -979,10 +1009,13 @@ mod linux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // old/new symbols + small-compare maps
     fn witness_symbol_inner(
         name: &str,
         old_syms: &[ContractSymbol],
         new_syms: &[ContractSymbol],
+        old_small: &SmallCompareConstants,
+        new_small: &SmallCompareConstants,
         options: &WitnessOptions,
         old_harness: &mut Harness,
         new_harness: &mut Harness,
@@ -1097,7 +1130,20 @@ mod linux {
             .chain(new_sym.constants.iter())
             .map(|c| c.0)
             .collect();
-        let inputs = build_inputs(&params, &constants, options.seed, options.budget);
+        let small_compare: BTreeSet<i64> = old_small
+            .get(name)
+            .into_iter()
+            .chain(new_small.get(name))
+            .flatten()
+            .copied()
+            .collect();
+        let inputs = build_inputs(
+            &params,
+            &constants,
+            &small_compare,
+            options.seed,
+            options.budget,
+        );
         let mut tried = 0usize;
         for input in &inputs {
             tried += 1;
@@ -2073,16 +2119,34 @@ mod linux {
             let params = [Ty::Int];
             let constants = BTreeSet::new();
             for budget in [1usize, 5, 64, 500] {
-                let inputs = build_inputs(&params, &constants, 42, budget);
+                let inputs = build_inputs(&params, &constants, &BTreeSet::new(), 42, budget);
                 assert_eq!(inputs.len(), budget, "budget {budget}");
             }
             // Deterministic: same seed, same inputs.
-            let a = build_inputs(&params, &constants, 42, 500);
-            let b = build_inputs(&params, &constants, 42, 500);
+            let a = build_inputs(&params, &constants, &BTreeSet::new(), 42, 500);
+            let b = build_inputs(&params, &constants, &BTreeSet::new(), 42, 500);
             assert_eq!(a.len(), b.len());
             for (x, y) in a.iter().zip(b.iter()) {
                 assert_eq!(x[0].display(), y[0].display());
             }
+        }
+
+        #[test]
+        fn small_compare_values_enter_corpus_with_neighbours() {
+            let params = [Ty::Int];
+            let constants = BTreeSet::new();
+            let small: BTreeSet<i64> = [42, -7].into_iter().collect();
+            let inputs = build_inputs(&params, &constants, &small, 42, 64);
+            let tried: Vec<String> = inputs.iter().map(|i| i[0].display()).collect();
+            for expected in ["41", "42", "43", "-8", "-7", "-6"] {
+                assert!(
+                    tried.iter().any(|v| v == expected),
+                    "{expected} in {tried:?}"
+                );
+            }
+            // Budget still bounds the total, deterministically.
+            let capped = build_inputs(&params, &constants, &small, 42, 5);
+            assert_eq!(capped.len(), 5);
         }
 
         #[test]

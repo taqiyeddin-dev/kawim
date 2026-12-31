@@ -272,9 +272,24 @@ fn contract_parse_bounds_and_validation() {
     ] {
         assert!(parse_contract(bad).is_err(), "accepted: {bad}");
     }
-    // Duplicate member names rejected.
-    let dup_member = "schema_version: 4\ntool: kawim\ntool_version: '1'\nsource: {file: x, format: ELF}\nsymbols: []\naggregates:\n  - name: struct S\n    kind: struct\n    size: 8\n    reachability: by_value\n    resolved: true\n    members:\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 4}\n";
-    assert!(parse_contract(dup_member).is_err());
+    // Same-name members are accepted (union alternatives in real
+    // debug info, e.g. glibc's __jmp_buf_tag): exact duplicates
+    // normalize to one member, different offsets stay distinct.
+    let dup_member = "schema_version: 4\ntool: kawim\ntool_version: '1'\nsource: {file: x, format: ELF}\nsymbols: []\naggregates:\n  - name: struct S\n    kind: struct\n    size: 8\n    reachability: by_value\n    resolved: true\n    members:\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 4}\n      - {name: x, type: int, declared_type: int, resolved: true, offset: 4}\n";
+    let parsed = parse_contract(dup_member).unwrap();
+    assert_eq!(parsed.aggregates[0].members.len(), 2);
+    // The member-count cap is checked before duplicate
+    // normalization: 100001 exact duplicates are still refused.
+    let mut hostile = String::from(
+        "schema_version: 4\ntool: kawim\ntool_version: '1'\nsource: {file: x, format: ELF}\nsymbols: []\naggregates:\n  - name: struct S\n    kind: struct\n    size: 8\n    reachability: by_value\n    resolved: true\n    members:\n",
+    );
+    for _ in 0..100_001 {
+        hostile.push_str(
+            "      - {name: x, type: int, declared_type: int, resolved: true, offset: 0}\n",
+        );
+    }
+    let err = parse_contract(&hostile).unwrap_err().to_string();
+    assert!(err.contains("implausibly many members"), "{err}");
     // Older schema header comment is not forced to v4 wording on
     // re-serialization of a v3 contract (item 27): the header names
     // the contract's own schema.
