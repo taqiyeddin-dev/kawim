@@ -81,8 +81,10 @@ enum Command {
     },
     /// Verify a binary against a previously extracted contract.
     ///
-    /// Exit codes: 0 = no breaking changes, 2 = breaking changes
-    /// found, 1 = error. Address-only changes are ignored.
+    /// Exit codes: 0 = no breaking changes in the checked
+    /// surface, 2 = breaking changes found or verdict UNVERIFIED
+    /// (a recorded surface could not be checked at all), 1 =
+    /// error. Address-only changes are ignored.
     Verify {
         /// Path to the newer binary to check.
         path: PathBuf,
@@ -328,7 +330,7 @@ fn run() -> Result<u8> {
             write_stdout(&text)?;
             // CI-friendly: breaking changes are a distinct exit code,
             // not a generic error.
-            Ok(if report.has_breaking() { 2 } else { 0 })
+            Ok(report.exit_code())
         }
     }
 }

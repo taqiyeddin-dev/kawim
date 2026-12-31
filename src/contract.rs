@@ -1129,6 +1129,15 @@ pub struct VerifyReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_gate: Option<CoverageGate>,
     pub summary: Summary,
+    /// Reasons the verdict is UNVERIFIED rather than OK: a surface
+    /// the contract recorded (or the binary declares via a debug
+    /// link) could not be checked at all in the new binary, so a
+    /// clean verdict would certify what was never examined.
+    /// Non-empty means exit code 2, like breaking, but the summary
+    /// counts are unchanged: unverified is not proven breaking.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
     /// Extraction warnings from contract and new binary, plus
     /// disclosures (pre-v4 contract, allowlist overrides).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1137,8 +1146,22 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
+    /// Exit-code-2 class: proven breaking, a failed coverage gate,
+    /// or an UNVERIFIED verdict (nothing of a recorded surface
+    /// could be checked). The name is historical; `unverified`
+    /// distinguishes the last case in the report itself.
     pub fn has_breaking(&self) -> bool {
-        self.summary.breaking > 0 || self.coverage_gate.map(|gate| !gate.passed).unwrap_or(false)
+        self.summary.breaking > 0
+            || !self.unverified.is_empty()
+            || self.coverage_gate.map(|gate| !gate.passed).unwrap_or(false)
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        if self.has_breaking() {
+            2
+        } else {
+            0
+        }
     }
 }
 
@@ -2261,6 +2284,83 @@ pub fn compare_contracts_with_options(
         });
     }
 
+    // UNVERIFIED verdict: a recorded/declared surface that could
+    // not be checked at all must not read as a clean OK. Partial
+    // loss stays suspicious (exit 0); total loss is exit 2, because
+    // the alternative is certifying safety without examining.
+    let old_coverage = contract_coverage(old);
+    let new_coverage = contract_coverage(new);
+    let old_noexcept = contract_noexcept_coverage(old);
+    let new_noexcept = contract_noexcept_coverage(new);
+    let mut unverified: Vec<String> = Vec::new();
+    if old_coverage.signatures > 0 && new_coverage.signatures == 0 && new_coverage.functions > 0 {
+        unverified.push(format!(
+            "signatures unverified: contract recorded {}/{} exported functions, new binary 0/{} — no signature could be checked",
+            old_coverage.signatures, old_coverage.functions, new_coverage.functions
+        ));
+    }
+    if old_noexcept.signatures > 0 && new_noexcept.signatures == 0 && new_coverage.signatures > 0 {
+        unverified.push(format!(
+            "noexcept unverified: recorded for {} signature(s) in contract, 0 in new binary",
+            old_noexcept.signatures
+        ));
+    }
+    // Declared-but-unread debug info (.gnu_debuglink not followed,
+    // split DWARF, unsupported compression) with zero signatures
+    // recovered: the binary says debug info exists and kawim did
+    // not read it, even when the contract also has none.
+    for (side, contract, coverage) in [
+        ("contract", old, old_coverage),
+        ("new binary", new, new_coverage),
+    ] {
+        if coverage.signatures > 0 || coverage.functions == 0 {
+            continue;
+        }
+        let unresolved: Vec<&String> = contract
+            .source
+            .debug_info
+            .as_ref()
+            .map(|info| {
+                info.warnings
+                    .iter()
+                    .filter(|w| {
+                        w.contains(".gnu_debuglink present but")
+                            || w.contains("signatures from it are unavailable")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if unresolved.is_empty() {
+            continue;
+        }
+        let strict = options.strict_signatures;
+        changes.push(Change {
+            severity: if strict { "breaking" } else { "suspicious" }.to_string(),
+            symbol: "(debug info)".to_string(),
+            arch: None,
+            change: "debug_info_unresolved".to_string(),
+            strict_reclassified: strict,
+            detail: format!(
+                "debug info unresolved in {side}: {}; signatures 0/{}",
+                unresolved
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                coverage.functions
+            ),
+        });
+        unverified.push(format!(
+            "debug info unresolved in {side} (signatures 0/{}): {}",
+            coverage.functions,
+            unresolved
+                .iter()
+                .map(|w| w.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+
     let severity_rank = |severity: &str| match severity {
         "breaking" => 0,
         "suspicious" => 1,
@@ -2293,7 +2393,7 @@ pub fn compare_contracts_with_options(
             .count(),
     };
 
-    let current_coverage = contract_coverage(new);
+    let current_coverage = new_coverage;
     let coverage_gate = options.min_signature_coverage.map(|threshold| {
         let signatures = current_coverage.signatures;
         let functions = current_coverage.functions;
@@ -2324,7 +2424,7 @@ pub fn compare_contracts_with_options(
         library_name: new.source.library_name.clone(),
         contract_library_name: old.source.library_name.clone(),
         signature_coverage: SignatureCoverage {
-            contract: contract_coverage(old),
+            contract: old_coverage,
             current: current_coverage,
         },
         layout_coverage: LayoutCoveragePair {
@@ -2332,14 +2432,15 @@ pub fn compare_contracts_with_options(
             current: LayoutCoverage::of(&new.aggregates),
         },
         noexcept_coverage: SignatureCoverage {
-            contract: contract_noexcept_coverage(old),
-            current: contract_noexcept_coverage(new),
+            contract: old_noexcept,
+            current: new_noexcept,
         },
         layout_diff_skipped,
         strict_signatures: options.strict_signatures,
         min_signature_coverage: options.min_signature_coverage,
         coverage_gate,
         summary,
+        unverified,
         warnings,
         changes,
     }
@@ -3049,18 +3150,65 @@ fn policy_lines(report: &VerifyReport) -> Vec<String> {
     lines
 }
 
-fn result_line(report: &VerifyReport) -> String {
-    if !report.has_breaking() {
-        return "Result: OK (no breaking changes)".to_string();
+/// Surfaces that were not checked but do not by themselves fail
+/// the run: the verdict must name them instead of implying a
+/// complete examination. noexcept unrecorded on both sides is
+/// the standing case — no producer encodes it, so failing every
+/// such verify would be unfixable noise; labeling it is not.
+fn verdict_qualifications(report: &VerifyReport) -> Vec<String> {
+    let mut qualifications = Vec::new();
+    let sig = &report.signature_coverage;
+    if sig.contract.signatures == 0 && sig.current.signatures == 0 && sig.current.functions > 0 {
+        qualifications.push(format!(
+            "signatures unverified (0/{} on both sides; symbol/constant surface only)",
+            sig.current.functions
+        ));
     }
+    let noexcept = &report.noexcept_coverage;
+    if noexcept.contract.signatures == 0
+        && noexcept.current.signatures == 0
+        && (noexcept.contract.functions > 0 || noexcept.current.functions > 0)
+    {
+        qualifications.push(format!(
+            "noexcept unverified (recorded for 0/{} signatures in contract, 0/{} in new binary)",
+            noexcept.contract.functions, noexcept.current.functions
+        ));
+    }
+    qualifications
+}
+
+fn result_line(report: &VerifyReport) -> String {
     let proven = report.summary.breaking - report.summary.strict_reclassified;
     let strict = report.summary.strict_reclassified;
     let gate_failed = report
         .coverage_gate
         .map(|gate| !gate.passed)
         .unwrap_or(false);
-    if proven > 0 && strict == 0 && !gate_failed {
+    if proven == 0 && strict == 0 && !gate_failed && report.unverified.is_empty() {
+        let qualifications = verdict_qualifications(report);
+        if report.summary.suspicious > 0 {
+            let mut line = format!(
+                "Result: NO BREAKING CHANGES FOUND, BUT {} SUSPICIOUS CHANGE(S) — not a clean OK",
+                report.summary.suspicious
+            );
+            if !qualifications.is_empty() {
+                line.push_str(&format!("; {}", qualifications.join("; ")));
+            }
+            return line;
+        }
+        if qualifications.is_empty() {
+            return "Result: OK (no breaking changes)".to_string();
+        }
+        return format!(
+            "Result: OK for the checked surface only (no breaking changes; {})",
+            qualifications.join("; ")
+        );
+    }
+    if proven > 0 && strict == 0 && !gate_failed && report.unverified.is_empty() {
         return "Result: BREAKING CHANGES FOUND".to_string();
+    }
+    if proven == 0 && strict == 0 && !gate_failed {
+        return format!("Result: UNVERIFIED ({})", report.unverified.join("; "));
     }
     let mut reasons = Vec::new();
     if proven > 0 {
@@ -3076,6 +3224,14 @@ fn result_line(report: &VerifyReport) -> String {
             "signature coverage {percent:.2}% below minimum {}%",
             gate.threshold
         ));
+    }
+    // In strict mode the same surfaces already appear as
+    // strict-reclassified breaking records; repeating the
+    // UNVERIFIED reasons would double-report one fact.
+    if strict == 0 {
+        for reason in &report.unverified {
+            reasons.push(format!("unverified: {reason}"));
+        }
     }
     format!("Result: FAILED ({})", reasons.join("; "))
 }
@@ -3209,14 +3365,10 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
             report.summary.internal_layout_changes
         ));
     }
-    let verdict = if !report.strict_signatures && report.coverage_gate.is_none() {
-        if report.has_breaking() {
-            "❌ breaking changes found".to_string()
-        } else {
-            "✅ no breaking changes".to_string()
-        }
-    } else if report.has_breaking() {
+    let verdict = if report.has_breaking() {
         format!("❌ {}", result_line(report).trim_start_matches("Result: "))
+    } else if report.summary.suspicious > 0 || !verdict_qualifications(report).is_empty() {
+        format!("⚠️ {}", result_line(report).trim_start_matches("Result: "))
     } else {
         "✅ no breaking changes".to_string()
     };
@@ -3901,7 +4053,10 @@ symbols:
         // Default text is the v0.3.0 shape: no policy line.
         let text = render_verify_text(&default);
         assert!(!text.contains("Strict signatures"), "{text}");
-        assert!(text.contains("Result: OK (no breaking changes)"), "{text}");
+        // Total signature loss is UNVERIFIED (exit-2 class), never
+        // a clean OK: nothing recorded could be checked.
+        assert!(text.contains("Result: UNVERIFIED"), "{text}");
+        assert!(!default.unverified.is_empty(), "{default:?}");
 
         let options = VerifyOptions {
             strict_signatures: true,
@@ -3927,6 +4082,62 @@ symbols:
         assert!(
             markdown.contains("strict mode: 1 change(s) unverifiable"),
             "{markdown}"
+        );
+    }
+
+    #[test]
+    fn total_signature_loss_is_unverified_not_ok() {
+        // Contract recorded signatures; the new binary has none, so
+        // no signature was actually checked. A clean OK (exit 0)
+        // would certify what was never examined.
+        let with = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let without = contract(vec![csym("f")]);
+        let report = compare_contracts(&with, &without);
+        assert!(report.has_breaking(), "{report:?}");
+        let text = render_verify_text(&report);
+        assert!(text.contains("Result: UNVERIFIED"), "{text}");
+        assert!(!text.contains("Result: OK"), "{text}");
+        let markdown = render_verify_markdown(&report);
+        assert!(markdown.contains("unverified"), "{markdown}");
+        assert!(!markdown.contains("✅"), "{markdown}");
+    }
+
+    #[test]
+    fn debuglink_unresolved_zero_signatures_is_unverified_not_ok() {
+        // Neither side has signatures, but the new binary declares a
+        // separate debug file that was not followed: debug info was
+        // expected and is missing, so 0/3 must not read as clean OK.
+        let old = contract(vec![csym("f"), csym("g"), csym("h")]);
+        let mut new = contract(vec![csym("f"), csym("g"), csym("h")]);
+        new.source.debug_info.as_mut().unwrap().warnings = vec![
+            ".gnu_debuglink present but the separate debug file was not followed (not implemented); pass it explicitly with --debug-info"
+                .to_string(),
+        ];
+        let report = compare_contracts(&old, &new);
+        assert!(report.has_breaking(), "{report:?}");
+        assert!(
+            severities(&report).contains(&("suspicious", "debug_info_unresolved")),
+            "{:?}",
+            severities(&report)
+        );
+        let text = render_verify_text(&report);
+        assert!(text.contains("Result: UNVERIFIED"), "{text}");
+        assert!(!text.contains("Result: OK"), "{text}");
+    }
+
+    #[test]
+    fn noexcept_unrecorded_on_both_sides_qualifies_the_verdict() {
+        // noexcept 0/N on both sides: signatures were checked, so
+        // the exit class stays 0, but the verdict must state that
+        // noexcept was not verified instead of a plain OK.
+        let with = contract(vec![csym_sig("f", sig("int", &[]))]);
+        let report = compare_contracts(&with, &with.clone());
+        assert!(!report.has_breaking(), "{report:?}");
+        let text = render_verify_text(&report);
+        assert!(text.contains("noexcept unverified"), "{text}");
+        assert!(
+            !text.contains("Result: OK (no breaking changes)\n"),
+            "{text}"
         );
     }
 

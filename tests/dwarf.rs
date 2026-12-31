@@ -619,9 +619,15 @@ fn strict_verify_cli_exit_codes_and_formats() {
             .unwrap()
     };
 
-    // Default: suspicious, exit 0.
+    // Default: total signature loss is UNVERIFIED, exit 2 — a
+    // clean OK would certify signatures never examined.
     let out = verify(&[]);
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Result: UNVERIFIED"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     // Strict: breaking, exit 2, in text/markdown/json.
     let out = verify(&["--strict-signatures"]);
     assert_eq!(out.status.code(), Some(2));
@@ -665,11 +671,18 @@ fn strict_verify_cli_exit_codes_and_formats() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Coverage gate: stripped is 0/10, fails at 1, passes at 0.
+    // Coverage gate: stripped is 0/10, fails at 1. At 0 the gate
+    // itself passes, but total signature loss is still UNVERIFIED
+    // (exit 2): a 0% gate must not re-certify an unchecked surface.
     let out = verify(&["--min-signature-coverage", "1"]);
     assert_eq!(out.status.code(), Some(2));
     let out = verify(&["--min-signature-coverage", "0"]);
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PASSED"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     // Invalid coverage values are exit 1.
     for bad in ["-1", "101", "95.5", "abc"] {
         let out = verify(&["--min-signature-coverage", bad]);

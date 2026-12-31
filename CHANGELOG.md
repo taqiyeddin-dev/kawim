@@ -5,6 +5,31 @@ the contract schema and classification rules may still change
 between 0.x releases; each entry states what is implemented and
 what remains open.
 
+## 0.6.3 — 2026-12-31
+
+- **UNVERIFIED verdict** (verdict/exit-code behavior change):
+  `verify` no longer reports a clean `Result: OK` when a recorded
+  surface could not be checked at all. If the contract recorded
+  signatures (or `noexcept` values) and the new binary yields none,
+  or either side declares debug info kawim did not read
+  (`.gnu_debuglink` not followed, split DWARF, unsupported DWARF
+  compression) with zero signatures recovered, the result is
+  `Result: UNVERIFIED` with the explicit reason, a
+  `debug_info_unresolved` suspicious record where applicable, an
+  `unverified` list in JSON, and **exit code 2** (previously exit 0
+  with `Result: OK`). The findings themselves remain suspicious,
+  not proven breaking, and summary counts are unchanged; partial
+  signature loss remains suspicious at exit 0, and
+  `--min-signature-coverage 0` no longer re-certifies a totally
+  unchecked surface. `noexcept` unrecorded on both sides (0/N)
+  now qualifies the verdict line (`OK for the checked surface
+  only … noexcept unverified`) without changing the exit code,
+  since no producer encodes it and there is nothing the user can
+  supply to fix that; likewise a plain symbol-only verify
+  (0 signatures on both sides, no debug link) stays exit 0 with
+  the qualification stated. Any suspicious finding also removes
+  the clean-OK wording.
+
 ## 0.6.2 — 2026-12-30
 
 - **Security audit fixes** (behavior changes noted): inputs,
